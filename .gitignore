@@ -16,7 +16,7 @@ env/
 *.egg-info/
 
 # Data
-data/
+dataset/
 *.zip
 *.tar
 *.tar.gz
