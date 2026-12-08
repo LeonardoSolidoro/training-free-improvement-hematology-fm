@@ -2,11 +2,9 @@
 
 ## 1. Environment Setup
 
-Create and activate the `group4` Conda environment, then install the packages listed in [`requirements.txt`](requirements.txt)
+Install the packages listed in [`requirements.txt`](requirements.txt)
 
 ```bash
-conda create -n group4 python=3.10 -y
-conda activate group4
 pip install -r requirements.txt
 ```
 
@@ -20,51 +18,43 @@ pip install -r requirements.txt
 
 Creates `external/` and clones the two external repositories (`MarrLab/DinoBloom` and `zxaoyou/segmentation_WBC`)
 
-```bash
-# Downloads DinoBloom-S (default: small)
-./scripts/setup_model.sh
-
-# Or specify a size explicitly
-./scripts/setup_model.sh --size large
-```
-
-```bash
-# Download and format all 3 datasets
-./scripts/setup_dataset.sh
-
-# Or run specific dataset(s) only
-./scripts/setup_dataset.sh --only mll23
-./scripts/setup_dataset.sh --only acevedo --only ku_optofil_pbc
-```
-
-Downloads and formats the datasets into `dataset/` in a unified `<dataset>/<class_name>/<image>` directory layout
-
-Included datasets:
-- **`mll23`**
-- **`acevedo`**
-- **`ku_optofil_pbc`**
-
 ---
 
 ## Project Structure
 
 ```text
 .
-├── dataset/            # Populated by scripts/setup_dataset.sh
-│   ├── acevedo/
-│   ├── ku_optofil_pbc/
-│   └── mll23/
 ├── external/           # Populated by scripts/setup_external.sh
 │   ├── DinoBloom/
 │   └── segmentation_WBC/
-├── models/             # Populated by scripts/setup_model.sh
 ├── notebooks/
-├── outputs/
+├── slurm/
+│   └── job_template.sbatch
 ├── scripts/
-│   ├── setup_dataset.sh
 │   ├── setup_external.sh
-│   └── setup_model.sh
 ├── src/
 ├── README.md
 └── requirements.txt
+```
+
+User folder structure:
+
+```text
+/p/project1/hai_1421/solidoro1/
+├── env.sh                 # Loads modules + activates ../venv + sets cache paths
+├── venv/                  # Python environment (safe from git clean / re-clones)
+├── results/               # Training outputs, checkpoints, Slurm .out logs
+└── your-repo/             
+```
+
+**Shared dataset:** one copy for everyone in `hai_1421`:
+
+```text
+/p/project1/hai_1421/shared/bsccm/
+├── data/
+│   ├── features/       precomputed embeddings
+│   └── models -> ../models
+└── models/
+    ├── DinoBloom-B.pth
+    └── <model-name>/   new models go in their own folder, with a short README on how to load them
 ```
