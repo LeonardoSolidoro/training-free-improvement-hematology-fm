@@ -28,10 +28,13 @@ Creates `external/` and clones the two external repositories (`MarrLab/DinoBloom
 │   ├── DinoBloom/
 │   └── segmentation_WBC/
 ├── notebooks/
-├── slurm/
-│   └── job_template.sbatch
+├── jobs/
+│   ├── job_template.sbatch
+│   └── preprocess_dataset.sbatch
 ├── scripts/
-│   ├── setup_external.sh
+│   ├── download_raw_datasets.sh
+│   ├── preprocess_dataset.py
+│   └── setup_external.sh
 ├── src/
 ├── README.md
 └── requirements.txt
@@ -40,21 +43,23 @@ Creates `external/` and clones the two external repositories (`MarrLab/DinoBloom
 User folder structure:
 
 ```text
-/p/project1/hai_1421/solidoro1/
+/p/project1/hai_1421/<user>/
 ├── env.sh                 # Loads modules + activates ../venv + sets cache paths
 ├── venv/                  # Python environment (safe from git clean / re-clones)
-├── results/               # Training outputs, checkpoints, Slurm .out logs
+├── results/
+│   ├── logs/              # Slurm .out logs
+│   └── runs/              # Training outputs, checkpoints, evaluation artifacts
 └── your-repo/             
 ```
 
-**Shared dataset:** one copy for everyone in `hai_1421`:
+**Shared data:** one copy for everyone in `hai_1421`:
 
 ```text
-/p/project1/hai_1421/shared/bsccm/
+/p/project1/hai_1421/shared/group4/
 ├── data/
-│   ├── features/       precomputed embeddings
-│   └── models -> ../models
+│   ├── acevedo/        # images.npy, meta.npz, manifest.json
+│   ├── ku_optofil_pbc/ # images.npy, meta.npz, manifest.json
+│   └── mll23/          # images.npy, meta.npz, manifest.json
 └── models/
-    ├── DinoBloom-B.pth
     └── <model-name>/   new models go in their own folder, with a short README on how to load them
 ```

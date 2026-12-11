@@ -38,7 +38,6 @@ external/
 outputs/
 wandb/
 logs/
-jobs/
 .claude/
 AGENTS.md
 

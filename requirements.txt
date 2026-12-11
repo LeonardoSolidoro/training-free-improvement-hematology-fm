@@ -8,3 +8,5 @@ iopath
 submitit
 matplotlib
 scikit-learn
+numpy
+pillow
