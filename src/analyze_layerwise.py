@@ -1,0 +1,1587 @@
+#!/usr/bin/env python3
+"""Compute and plot layer-wise representation geometry, CKA, mutual k-NN, and attention metrics."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import random
+import traceback
+from pathlib import Path
+from typing import Any
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+DEFAULT_OUTPUT_ROOT = Path("/p/project1/hai_1421/solidoro1/results/runs")
+REPRESENTATION_NAMES: tuple[str, str, str] = ("attn", "ffn", "block")
+TOKEN_TYPES: tuple[str, str] = ("cls", "patch_mean")
+METRIC_NORMS: tuple[str, str] = ("l2", "layernorm")
+
+DEFAULT_KNN_KS: tuple[int, int] = (2, 20)
+DEFAULT_KNN_BATCH_SIZE: int = 1024
+DEFAULT_ID_SAMPLES: int = 10000
+DEFAULT_ATTN_CHUNK_SIZE: int = 1024
+DEFAULT_SPECTRUM_FIT_MIN_RANK: int = 10
+DEFAULT_SPECTRUM_FIT_MAX_RANK: int = 500
+DEFAULT_SEED: int = 42
+
+REP_COLORS: dict[str, str] = {
+    "attn": "#1f77b4",
+    "ffn": "#ff7f0e",
+    "block": "#2ca02c",
+}
+REP_LABELS: dict[str, str] = {
+    "attn": "Attention Output",
+    "ffn": "FFN Output",
+    "block": "Block Output",
+}
+TOKEN_LABELS: dict[str, str] = {
+    "cls": "CLS Token",
+    "patch_mean": "Mean Patch Token",
+}
+NORM_QUANTILE_LEVELS: tuple[float, ...] = (0.01, 0.05, 0.25, 0.50, 0.75, 0.95, 0.99)
+COS_QUANTILE_LEVELS: tuple[float, ...] = (0.05, 0.25, 0.50, 0.75, 0.95)
+
+
+def set_seed(seed: int) -> None:
+    """Set global RNG seeds across Python, NumPy, and PyTorch."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def get_device() -> torch.device:
+    """Select the best available compute device dynamically."""
+    return torch.device(
+        "cuda"
+        if torch.cuda.is_available()
+        else "mps"
+        if torch.backends.mps.is_available()
+        else "cpu"
+    )
+
+
+def normalize_for_metric(features: torch.Tensor, method: str) -> torch.Tensor:
+    """Apply L2 normalization or LayerNorm along the last dimension before cosine/k-NN metrics."""
+    # features shape: (..., D)
+    float_features = features.float()
+    if method == "l2":
+        return F.normalize(float_features, p=2, dim=-1, eps=1e-12)
+    if method == "layernorm":
+        return F.layer_norm(float_features, normalized_shape=(float_features.shape[-1],))
+    raise ValueError(f"Unsupported metric normalization '{method}'. Expected one of {METRIC_NORMS}.")
+
+
+def _load_manifest(features_dir: Path) -> dict[str, Any]:
+    """Load and validate manifest.json from an extracted features directory."""
+    manifest_path = features_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing manifest.json in '{features_dir}'.")
+
+    with manifest_path.open("r", encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    required_keys = (
+        "dataset_name",
+        "model_name",
+        "num_samples",
+        "num_layers",
+        "embed_dim",
+        "num_heads",
+        "num_patches",
+        "arrays",
+    )
+    for key in required_keys:
+        if key not in manifest:
+            raise KeyError(f"Manifest '{manifest_path}' is missing required key '{key}'.")
+
+    num_patches = int(manifest["num_patches"])
+    grid_size = math.isqrt(num_patches)
+    if grid_size * grid_size != num_patches:
+        raise ValueError(f"num_patches={num_patches} is not a perfect square; cannot build 2D patch grid.")
+
+    return manifest
+
+
+def _validate_feature_files(
+    features_dir: Path,
+    manifest: dict[str, Any],
+    representations: list[str],
+    token_types: list[str],
+) -> None:
+    """Verify all required .npy files exist and match manifest shapes."""
+    required_arrays: list[str] = ["cls_to_patch_attn"]
+    for rep in representations:
+        required_arrays.extend(
+            [
+                f"cls_norm_{rep}",
+                f"patch_norm_{rep}",
+                f"cls_patch_cosine_{rep}",
+            ]
+        )
+        for tok in token_types:
+            required_arrays.append(f"{tok}_{rep}")
+        # CLS-to-Mean-Patch CKA always requires both cls_{rep} and patch_mean_{rep}
+        for tok in TOKEN_TYPES:
+            if f"{tok}_{rep}" not in required_arrays:
+                required_arrays.append(f"{tok}_{rep}")
+
+    arrays_meta = manifest["arrays"]
+    for name in required_arrays:
+        if name not in arrays_meta:
+            raise KeyError(f"Manifest 'arrays' is missing '{name}'.")
+        npy_path = features_dir / f"{name}.npy"
+        if not npy_path.is_file():
+            raise FileNotFoundError(f"Missing feature file '{npy_path}'.")
+        expected_shape = tuple(int(v) for v in arrays_meta[name])
+        arr = np.load(npy_path, mmap_mode="r")
+        try:
+            if arr.shape != expected_shape:
+                raise ValueError(f"Array '{npy_path}' has shape {arr.shape}, expected {expected_shape}.")
+        finally:
+            del arr
+
+
+def compute_norm_quantiles(
+    cls_norm_path: Path,
+    patch_norm_path: Path,
+    num_layers: int,
+) -> dict[str, np.ndarray]:
+    """Compute per-layer norm quantiles, min/max, mean, and std for CLS and patch tokens."""
+    cls_mm = np.load(cls_norm_path, mmap_mode="r")
+    patch_mm = np.load(patch_norm_path, mmap_mode="r")
+    try:
+        # cls_mm shape: (N, L), patch_mm shape: (N, L, P)
+        n_q = len(NORM_QUANTILE_LEVELS)
+        cls_q = np.empty((num_layers, n_q), dtype=np.float64)
+        patch_q = np.empty((num_layers, n_q), dtype=np.float64)
+        cls_mean = np.empty(num_layers, dtype=np.float64)
+        cls_std = np.empty(num_layers, dtype=np.float64)
+        cls_min = np.empty(num_layers, dtype=np.float64)
+        cls_max = np.empty(num_layers, dtype=np.float64)
+        patch_mean = np.empty(num_layers, dtype=np.float64)
+        patch_std = np.empty(num_layers, dtype=np.float64)
+        patch_min = np.empty(num_layers, dtype=np.float64)
+        patch_max = np.empty(num_layers, dtype=np.float64)
+
+        for layer_idx in range(num_layers):
+            c_vals = np.asarray(cls_mm[:, layer_idx], dtype=np.float64)
+            p_vals = np.asarray(patch_mm[:, layer_idx, :], dtype=np.float64).ravel()
+
+            cls_q[layer_idx] = np.quantile(c_vals, NORM_QUANTILE_LEVELS)
+            cls_mean[layer_idx] = float(c_vals.mean())
+            cls_std[layer_idx] = float(c_vals.std())
+            cls_min[layer_idx] = float(c_vals.min())
+            cls_max[layer_idx] = float(c_vals.max())
+
+            patch_q[layer_idx] = np.quantile(p_vals, NORM_QUANTILE_LEVELS)
+            patch_mean[layer_idx] = float(p_vals.mean())
+            patch_std[layer_idx] = float(p_vals.std())
+            patch_min[layer_idx] = float(p_vals.min())
+            patch_max[layer_idx] = float(p_vals.max())
+
+        return {
+            "cls_quantiles": cls_q,
+            "cls_mean": cls_mean,
+            "cls_std": cls_std,
+            "cls_min": cls_min,
+            "cls_max": cls_max,
+            "patch_quantiles": patch_q,
+            "patch_mean": patch_mean,
+            "patch_std": patch_std,
+            "patch_min": patch_min,
+            "patch_max": patch_max,
+        }
+    finally:
+        del cls_mm
+        del patch_mm
+
+
+def compute_spectral_metrics(
+    x: np.ndarray,
+    fit_min_rank: int = DEFAULT_SPECTRUM_FIT_MIN_RANK,
+    fit_max_rank: int = DEFAULT_SPECTRUM_FIT_MAX_RANK,
+) -> dict[str, Any]:
+    """Compute covariance eigenspectrum, Spectral Entropy, Roy-Vetterli Effective Rank, PR, and power-law decay."""
+    # x shape: (N, D)
+    if x.ndim != 2 or x.shape[0] < 2:
+        raise ValueError(f"Expected 2D array with >= 2 samples, got shape {x.shape}.")
+
+    n_samples, dim = x.shape
+    x_f64 = np.asarray(x, dtype=np.float64)
+    xc = x_f64 - x_f64.mean(axis=0, keepdims=True)
+    # cov shape: (D, D)
+    cov = (xc.T @ xc) / float(n_samples - 1)
+    eigvals = np.linalg.eigvalsh(cov)[::-1]
+    eigvals = np.maximum(eigvals, 0.0)
+
+    total = float(eigvals.sum())
+    if total <= 0.0:
+        raise ValueError("Covariance matrix has non-positive trace; cannot compute spectral metrics.")
+
+    p = eigvals / total
+    pos_mask = p > 0.0
+    spectral_entropy = float(-np.sum(p[pos_mask] * np.log(p[pos_mask])))
+    spectral_entropy_norm = float(spectral_entropy / np.log(dim)) if dim > 1 else 0.0
+    effective_rank = float(np.exp(spectral_entropy))
+    participation_ratio = float((total ** 2) / np.sum(eigvals ** 2))
+
+    ranks = np.arange(1, dim + 1, dtype=np.float64)
+    fit_mask = (
+        (ranks >= float(fit_min_rank))
+        & (ranks <= float(min(fit_max_rank, dim)))
+        & (eigvals > eigvals[0] * 1e-4)
+    )
+    if int(np.count_nonzero(fit_mask)) < 3:
+        fit_mask = (ranks >= 1.0) & (ranks <= float(dim)) & (eigvals > eigvals[0] * 1e-6)
+    if int(np.count_nonzero(fit_mask)) < 2:
+        raise ValueError("Fewer than 2 positive eigenvalues available to fit power-law decay exponent.")
+
+    log_r = np.log10(ranks[fit_mask])
+    log_l = np.log10(eigvals[fit_mask])
+    slope, intercept = np.polyfit(log_r, log_l, deg=1)
+    pred = slope * log_r + intercept
+    ss_res = float(np.sum((log_l - pred) ** 2))
+    ss_tot = float(np.sum((log_l - log_l.mean()) ** 2))
+    r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 0.0 else 1.0
+
+    return {
+        "eigvals": eigvals,
+        "spectral_entropy": spectral_entropy,
+        "spectral_entropy_norm": spectral_entropy_norm,
+        "effective_rank": effective_rank,
+        "participation_ratio": participation_ratio,
+        "powerlaw_alpha": float(-slope),
+        "powerlaw_intercept": float(intercept),
+        "powerlaw_r2": r2,
+        "fit_rank_min": int(ranks[fit_mask][0]),
+        "fit_rank_max": int(ranks[fit_mask][-1]),
+    }
+
+
+def compute_anisotropy(x: np.ndarray) -> float:
+    """Compute exact mean pairwise cosine similarity over all N*(N-1) distinct pairs in O(ND)."""
+    # x shape: (N, D)
+    if x.ndim != 2 or x.shape[0] < 2:
+        raise ValueError(f"Expected 2D array with >= 2 samples, got shape {x.shape}.")
+
+    n_samples = int(x.shape[0])
+    x_f64 = np.asarray(x, dtype=np.float64)
+    norms = np.linalg.norm(x_f64, axis=-1, keepdims=True)
+    unit = x_f64 / np.maximum(norms, 1e-12)
+    # sum_vec shape: (D,)
+    sum_vec = unit.sum(axis=0)
+    return float((float(np.dot(sum_vec, sum_vec)) - n_samples) / (n_samples * (n_samples - 1)))
+
+
+def compute_twonn_intrinsic_dim(
+    x: np.ndarray,
+    max_samples: int,
+    seed: int,
+    batch_size: int,
+    device: torch.device,
+) -> float:
+    """Estimate intrinsic dimension using TwoNN (Facco et al. 2017) on a seeded subsample."""
+    # x shape: (N, D)
+    if x.ndim != 2 or x.shape[0] < 4:
+        raise ValueError(f"TwoNN requires at least 4 samples, got shape {x.shape}.")
+    if max_samples < 4:
+        raise ValueError(f"max_samples must be >= 4, got {max_samples}.")
+
+    n_total = int(x.shape[0])
+    if n_total > max_samples:
+        rng = np.random.default_rng(seed)
+        indices = np.sort(rng.choice(n_total, size=max_samples, replace=False))
+        x_sub = np.asarray(x[indices], dtype=np.float64)
+    else:
+        x_sub = np.asarray(x, dtype=np.float64)
+
+    m_samples = int(x_sub.shape[0])
+    xc = x_sub - x_sub.mean(axis=0, keepdims=True)
+    # xt shape: (m_samples, D)
+    xt = torch.from_numpy(xc).to(device=device, dtype=torch.float32)
+
+    k_probe = min(32, m_samples - 1)
+    nearest_list: list[np.ndarray] = []
+
+    with torch.no_grad():
+        for start in range(0, m_samples, batch_size):
+            end = min(start + batch_size, m_samples)
+            # dists shape: (end - start, m_samples)
+            dists = torch.cdist(xt[start:end], xt, p=2)
+            row_idx = torch.arange(end - start, device=device)
+            col_idx = torch.arange(start, end, device=device)
+            dists[row_idx, col_idx] = float("inf")
+            topk_dists, _ = torch.topk(dists, k=k_probe, dim=1, largest=False)
+            nearest_list.append(topk_dists.cpu().numpy())
+
+    nearest = np.concatenate(nearest_list, axis=0)
+    ratios: list[float] = []
+    for row in nearest:
+        r1 = 0.0
+        r2 = 0.0
+        for d in row:
+            val = float(d)
+            if r1 <= 0.0:
+                if val > 1e-12:
+                    r1 = val
+            else:
+                if val > r1 * (1.0 + 1e-6):
+                    r2 = val
+                    break
+        if r1 > 0.0 and r2 > r1:
+            ratios.append(r2 / r1)
+
+    if len(ratios) < 4:
+        raise ValueError(f"Too few valid TwoNN distance ratios ({len(ratios)}) to estimate intrinsic dimension.")
+
+    mu = np.sort(np.asarray(ratios, dtype=np.float64))
+    n_valid = len(mu)
+    cdf = np.arange(1, n_valid + 1, dtype=np.float64) / float(n_valid + 1)
+    keep = max(2, int(0.90 * n_valid))
+
+    lx = np.log(mu[:keep])
+    ly = -np.log(1.0 - cdf[:keep])
+    denom = float(np.dot(lx, lx))
+    if denom <= 0.0:
+        raise ValueError("Degenerate TwoNN log-ratios; denominator is zero.")
+    return float(np.dot(lx, ly) / denom)
+
+
+def _centered_layer_f64(mm: np.ndarray, layer_idx: int, device: torch.device) -> torch.Tensor:
+    """Load one layer (N, D) from a memmap, center it, and return float64 tensor on device."""
+    arr = np.asarray(mm[:, layer_idx, :], dtype=np.float64)
+    arr = arr - arr.mean(axis=0, keepdims=True)
+    return torch.from_numpy(arr).to(device=device, dtype=torch.float64)
+
+
+def compute_linear_cka_matrix(
+    array_path: Path,
+    num_layers: int,
+    device: torch.device,
+) -> dict[str, np.ndarray]:
+    """Compute exact LxL Linear CKA matrix plus adjacent and final-layer curves."""
+    mm = np.load(array_path, mmap_mode="r")
+    try:
+        cka_matrix = np.ones((num_layers, num_layers), dtype=np.float64)
+        self_norms = np.empty(num_layers, dtype=np.float64)
+
+        with torch.no_grad():
+            for idx in range(num_layers):
+                xa = _centered_layer_f64(mm, idx, device)
+                # gram_a shape: (D, D)
+                gram_a = xa.T @ xa
+                self_norms[idx] = float(torch.linalg.matrix_norm(gram_a, ord="fro").item())
+
+            for a in range(num_layers):
+                xa = _centered_layer_f64(mm, a, device)
+                norm_a = self_norms[a]
+                for b in range(a + 1, num_layers):
+                    xb = _centered_layer_f64(mm, b, device)
+                    norm_b = self_norms[b]
+                    if norm_a <= 0.0 or norm_b <= 0.0:
+                        val = 0.0
+                    else:
+                        cross = xb.T @ xa
+                        cross_sq = float(torch.sum(cross * cross).item())
+                        val = cross_sq / (norm_a * norm_b)
+                    cka_matrix[a, b] = val
+                    cka_matrix[b, a] = val
+
+        adjacent = np.array([cka_matrix[l, l - 1] for l in range(1, num_layers)], dtype=np.float64)
+        to_final = cka_matrix[:, num_layers - 1].copy()
+        return {
+            "matrix": cka_matrix,
+            "adjacent": adjacent,
+            "to_final": to_final,
+        }
+    finally:
+        del mm
+
+
+def compute_cls_to_mean_patch_cka(
+    cls_path: Path,
+    patch_mean_path: Path,
+    num_layers: int,
+    device: torch.device,
+) -> np.ndarray:
+    """Compute exact Linear CKA between CLS and mean patch tokens at every layer."""
+    cls_mm = np.load(cls_path, mmap_mode="r")
+    patch_mm = np.load(patch_mean_path, mmap_mode="r")
+    try:
+        scores = np.empty(num_layers, dtype=np.float64)
+        with torch.no_grad():
+            for idx in range(num_layers):
+                xc = _centered_layer_f64(cls_mm, idx, device)
+                xp = _centered_layer_f64(patch_mm, idx, device)
+                norm_c = float(torch.linalg.matrix_norm(xc.T @ xc, ord="fro").item())
+                norm_p = float(torch.linalg.matrix_norm(xp.T @ xp, ord="fro").item())
+                if norm_c <= 0.0 or norm_p <= 0.0:
+                    scores[idx] = 0.0
+                else:
+                    cross = xp.T @ xc
+                    scores[idx] = float(torch.sum(cross * cross).item()) / (norm_c * norm_p)
+        return scores
+    finally:
+        del cls_mm
+        del patch_mm
+
+
+def compute_mutual_knn_overlaps(
+    array_path: Path,
+    num_layers: int,
+    knn_ks: list[int],
+    metric_norm: str,
+    batch_size: int,
+    device: torch.device,
+) -> dict[int, dict[str, np.ndarray]]:
+    """Compute LxL Mutual k-NN overlap matrices and adjacent/final curves for each k in knn_ks."""
+    if not knn_ks:
+        raise ValueError("knn_ks must be non-empty.")
+    sorted_ks = sorted(set(int(k) for k in knn_ks))
+    max_k = sorted_ks[-1]
+    if sorted_ks[0] < 1:
+        raise ValueError(f"All k values in knn_ks must be >= 1, got {sorted_ks}.")
+
+    mm = np.load(array_path, mmap_mode="r")
+    try:
+        n_samples = int(mm.shape[0])
+        if max_k >= n_samples:
+            raise ValueError(f"k-NN max_k={max_k} must be strictly less than num_samples={n_samples}.")
+
+        # Cache top-max_k indices per layer on CPU: shape (L, N, max_k), int32
+        neighbors_all = np.empty((num_layers, n_samples, max_k), dtype=np.int32)
+        with torch.no_grad():
+            for layer_idx in range(num_layers):
+                raw_x = np.array(mm[:, layer_idx, :], dtype=np.float32, copy=True)
+                x_dev = torch.from_numpy(raw_x).to(device=device, dtype=torch.float32)
+                normed = normalize_for_metric(x_dev, metric_norm)
+                cos_vecs = F.normalize(normed, p=2, dim=-1, eps=1e-12)
+                # cos_vecs_t shape: (D, N)
+                cos_vecs_t = cos_vecs.T
+
+                for start in range(0, n_samples, batch_size):
+                    end = min(start + batch_size, n_samples)
+                    # sims shape: (end - start, N)
+                    sims = cos_vecs[start:end] @ cos_vecs_t
+                    row_idx = torch.arange(end - start, device=device)
+                    col_idx = torch.arange(start, end, device=device)
+                    sims[row_idx, col_idx] = -float("inf")
+                    _, top_idx = torch.topk(sims, k=max_k, dim=1, largest=True)
+                    neighbors_all[layer_idx, start:end] = top_idx.cpu().numpy().astype(np.int32, copy=False)
+
+        results: dict[int, dict[str, np.ndarray]] = {}
+        chunk_rows = 4096
+        for k in sorted_ks:
+            matrix = np.ones((num_layers, num_layers), dtype=np.float64)
+            nb_k = neighbors_all[:, :, :k]
+            for a in range(num_layers):
+                na = nb_k[a]
+                for b in range(a + 1, num_layers):
+                    nb = nb_k[b]
+                    matched = 0
+                    for start in range(0, n_samples, chunk_rows):
+                        end = min(start + chunk_rows, n_samples)
+                        # eq shape: (chunk, k, k)
+                        eq = na[start:end, :, None] == nb[start:end, None, :]
+                        matched += int(np.count_nonzero(eq.any(axis=-1)))
+                    overlap = float(matched) / float(n_samples * k)
+                    matrix[a, b] = overlap
+                    matrix[b, a] = overlap
+
+            adjacent = np.array([matrix[l, l - 1] for l in range(1, num_layers)], dtype=np.float64)
+            to_final = matrix[:, num_layers - 1].copy()
+            results[k] = {
+                "matrix": matrix,
+                "adjacent": adjacent,
+                "to_final": to_final,
+            }
+        return results
+    finally:
+        del mm
+
+
+def compute_cls_patch_cosine_stats(
+    cos_path: Path,
+    num_layers: int,
+    grid_size: int,
+) -> dict[str, np.ndarray]:
+    """Compute per-layer CLS-vs-patch cosine similarity distributions and spatial maps."""
+    mm = np.load(cos_path, mmap_mode="r")
+    try:
+        # mm shape: (N, L, P)
+        n_q = len(COS_QUANTILE_LEVELS)
+        means = np.empty(num_layers, dtype=np.float64)
+        stds = np.empty(num_layers, dtype=np.float64)
+        quantiles = np.empty((num_layers, n_q), dtype=np.float64)
+        spatial_mean = np.empty((num_layers, grid_size, grid_size), dtype=np.float64)
+
+        for layer_idx in range(num_layers):
+            vals = np.asarray(mm[:, layer_idx, :], dtype=np.float64)
+            flat = vals.ravel()
+            means[layer_idx] = float(flat.mean())
+            stds[layer_idx] = float(flat.std())
+            quantiles[layer_idx] = np.quantile(flat, COS_QUANTILE_LEVELS)
+            spatial_mean[layer_idx] = vals.mean(axis=0).reshape(grid_size, grid_size)
+
+        return {
+            "mean": means,
+            "std": stds,
+            "quantiles": quantiles,
+            "spatial_mean": spatial_mean,
+        }
+    finally:
+        del mm
+
+
+def compute_attention_stats(
+    attn_path: Path,
+    num_layers: int,
+    num_heads: int,
+    num_patches: int,
+    grid_size: int,
+    chunk_size: int,
+) -> dict[str, np.ndarray]:
+    """Stream cls_to_patch_attn.npy to compute averaged heatmaps and re-normalized patch entropy."""
+    mm = np.load(attn_path, mmap_mode="r")
+    try:
+        # mm shape: (N, L, H, P)
+        n_samples = int(mm.shape[0])
+        attn_sum_lhp = np.zeros((num_layers, num_heads, num_patches), dtype=np.float64)
+        ent_sum_lh = np.zeros((num_layers, num_heads), dtype=np.float64)
+        ent_sq_sum_lh = np.zeros((num_layers, num_heads), dtype=np.float64)
+        ent_sum_l = np.zeros(num_layers, dtype=np.float64)
+        ent_sq_sum_l = np.zeros(num_layers, dtype=np.float64)
+
+        for start in range(0, n_samples, chunk_size):
+            end = min(start + chunk_size, n_samples)
+            # chunk shape: (B, L, H, P)
+            chunk = np.asarray(mm[start:end], dtype=np.float64)
+            attn_sum_lhp += chunk.sum(axis=0)
+
+            row_sums = chunk.sum(axis=-1, keepdims=True)
+            p_norm = chunk / np.maximum(row_sums, 1e-12)
+            # ent shape: (B, L, H)
+            ent = -np.sum(np.where(p_norm > 0.0, p_norm * np.log(np.maximum(p_norm, 1e-30)), 0.0), axis=-1)
+
+            ent_sum_lh += ent.sum(axis=0)
+            ent_sq_sum_lh += np.square(ent).sum(axis=0)
+            ent_sum_l += ent.sum(axis=(0, 2))
+            ent_sq_sum_l += np.square(ent).sum(axis=(0, 2))
+
+        attn_mean_lhp = attn_sum_lhp / float(n_samples)
+        attn_mean_per_layer_head = attn_mean_lhp.reshape(num_layers, num_heads, grid_size, grid_size)
+        attn_mean_per_layer = attn_mean_per_layer_head.mean(axis=1)
+
+        ent_mean_lh = ent_sum_lh / float(n_samples)
+        ent_var_lh = np.maximum(ent_sq_sum_lh / float(n_samples) - np.square(ent_mean_lh), 0.0)
+        ent_std_lh = np.sqrt(ent_var_lh)
+
+        denom_lh = float(n_samples * num_heads)
+        ent_mean_l = ent_sum_l / denom_lh
+        ent_var_l = np.maximum(ent_sq_sum_l / denom_lh - np.square(ent_mean_l), 0.0)
+        ent_std_l = np.sqrt(ent_var_l)
+        ent_norm_mean_l = ent_mean_l / np.log(float(num_patches))
+
+        return {
+            "attn_mean_per_layer": attn_mean_per_layer,
+            "attn_mean_per_layer_head": attn_mean_per_layer_head,
+            "entropy_mean_l": ent_mean_l,
+            "entropy_std_l": ent_std_l,
+            "entropy_norm_mean_l": ent_norm_mean_l,
+            "entropy_mean_lh": ent_mean_lh,
+            "entropy_std_lh": ent_std_lh,
+        }
+    finally:
+        del mm
+
+
+# ---------------------------------------------------------------------------
+# Plotting Helpers
+# ---------------------------------------------------------------------------
+
+
+def _draw_candle_series(
+    ax: plt.Axes,
+    layers: np.ndarray,
+    quantiles: np.ndarray,
+    means: np.ndarray,
+    color: str,
+) -> None:
+    """Draw candle plots (5th-95th wick, 25th-75th IQR body, median bar, mean dot) per layer."""
+    # quantiles columns: 0->1%, 1->5%, 2->25%, 3->50%, 4->75%, 5->95%, 6->99%
+    q05 = quantiles[:, 1]
+    q25 = quantiles[:, 2]
+    q50 = quantiles[:, 3]
+    q75 = quantiles[:, 4]
+    q95 = quantiles[:, 5]
+
+    ax.vlines(layers, q05, q95, colors=color, linewidth=1.3, alpha=0.85, label="5th–95th pct")
+    heights = np.maximum(q75 - q25, 1e-8)
+    ax.bar(
+        layers,
+        heights,
+        bottom=q25,
+        width=0.52,
+        color=color,
+        alpha=0.35,
+        edgecolor=color,
+        linewidth=1.1,
+        label="25th–75th pct (IQR)",
+    )
+    ax.hlines(q50, layers - 0.26, layers + 0.26, colors="#111111", linewidth=1.8, label="Median")
+    ax.scatter(layers, means, color="#d62728", s=16, zorder=4, label="Mean")
+
+
+def _plot_token_norms_candle(
+    out_path: Path,
+    norm_results: dict[str, dict[str, np.ndarray]],
+    representations: list[str],
+    num_layers: int,
+    title_prefix: str,
+) -> None:
+    n_rows = len(representations)
+    layers = np.arange(1, num_layers + 1)
+    fig, axes = plt.subplots(n_rows, 2, figsize=(13, 3.6 * n_rows), squeeze=False, sharex=True)
+
+    for row_idx, rep in enumerate(representations):
+        stats = norm_results[rep]
+        color = REP_COLORS[rep]
+
+        ax_cls = axes[row_idx, 0]
+        _draw_candle_series(ax_cls, layers, stats["cls_quantiles"], stats["cls_mean"], color)
+        ax_cls.set_title(f"{REP_LABELS[rep]} — CLS Token Norms")
+        ax_cls.set_ylabel("L2 Norm (raw)")
+        ax_cls.grid(alpha=0.25)
+
+        ax_patch = axes[row_idx, 1]
+        _draw_candle_series(ax_patch, layers, stats["patch_quantiles"], stats["patch_mean"], color)
+        ax_patch.set_title(f"{REP_LABELS[rep]} — Patch Token Norms (all patches)")
+        ax_patch.set_ylabel("L2 Norm (raw)")
+        ax_patch.grid(alpha=0.25)
+
+        if row_idx == 0:
+            ax_cls.legend(loc="upper left", fontsize=8)
+
+    for col in range(2):
+        axes[-1, col].set_xlabel("Layer")
+        axes[-1, col].set_xticks(layers if num_layers <= 16 else layers[::2])
+
+    fig.suptitle(f"{title_prefix}: Token L2 Norms Before Normalization", fontsize=13, y=0.995)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+def _plot_spectral_entropy_and_erank(
+    out_path: Path,
+    geom: dict[str, dict[str, dict[str, np.ndarray]]],
+    representations: list[str],
+    token_types: list[str],
+    num_layers: int,
+    title_prefix: str,
+) -> None:
+    layers = np.arange(1, num_layers + 1)
+    n_cols = len(token_types)
+    fig, axes = plt.subplots(2, n_cols, figsize=(6.5 * n_cols, 8.0), squeeze=False, sharex=True)
+
+    for col_idx, tok in enumerate(token_types):
+        for rep in representations:
+            data = geom[rep][tok]
+            axes[0, col_idx].plot(
+                layers,
+                data["spectral_entropy"],
+                marker="o",
+                markersize=3.5,
+                color=REP_COLORS[rep],
+                label=REP_LABELS[rep],
+            )
+            axes[1, col_idx].plot(
+                layers,
+                data["effective_rank"],
+                marker="o",
+                markersize=3.5,
+                color=REP_COLORS[rep],
+                label=REP_LABELS[rep],
+            )
+
+        axes[0, col_idx].set_title(f"{TOKEN_LABELS[tok]} — Spectral Entropy")
+        axes[0, col_idx].set_ylabel("Spectral Entropy (nats)")
+        axes[0, col_idx].grid(alpha=0.25)
+        axes[0, col_idx].legend(fontsize=8)
+
+        axes[1, col_idx].set_title(f"{TOKEN_LABELS[tok]} — Effective Rank (Roy–Vetterli)")
+        axes[1, col_idx].set_ylabel("Effective Rank")
+        axes[1, col_idx].set_xlabel("Layer")
+        axes[1, col_idx].set_xticks(layers if num_layers <= 16 else layers[::2])
+        axes[1, col_idx].grid(alpha=0.25)
+        axes[1, col_idx].legend(fontsize=8)
+
+    fig.suptitle(f"{title_prefix}: Spectral Entropy & Effective Rank", fontsize=13, y=0.995)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+def _plot_covariance_spectrum_and_powerlaw(
+    out_path: Path,
+    geom: dict[str, dict[str, dict[str, np.ndarray]]],
+    representations: list[str],
+    token_types: list[str],
+    num_layers: int,
+    title_prefix: str,
+) -> None:
+    layers = np.arange(1, num_layers + 1)
+    n_rows = len(representations)
+    n_cols = len(token_types) + 1
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5.2 * n_cols, 3.8 * n_rows), squeeze=False)
+    cmap = plt.get_cmap("viridis")
+
+    for row_idx, rep in enumerate(representations):
+        for col_idx, tok in enumerate(token_types):
+            ax = axes[row_idx, col_idx]
+            eigvals_all = geom[rep][tok]["eigvals"]  # shape: (L, D)
+            ranks = np.arange(1, eigvals_all.shape[1] + 1)
+            for layer_idx in range(num_layers):
+                frac = layer_idx / max(1, num_layers - 1)
+                ev = np.maximum(eigvals_all[layer_idx], 1e-12)
+                lbl = f"L{layer_idx + 1}" if layer_idx in (0, num_layers // 2, num_layers - 1) else None
+                ax.loglog(ranks, ev, color=cmap(frac), alpha=0.8, linewidth=1.2, label=lbl)
+            ax.set_title(f"{REP_LABELS[rep]} — {TOKEN_LABELS[tok]} Spectrum")
+            ax.set_xlabel("Eigenvalue Rank k")
+            ax.set_ylabel("Eigenvalue λ_k")
+            ax.grid(alpha=0.25, which="both")
+            ax.legend(fontsize=7)
+
+        ax_alpha = axes[row_idx, -1]
+        for tok in token_types:
+            ls = "-" if tok == "cls" else "--"
+            ax_alpha.plot(
+                layers,
+                geom[rep][tok]["powerlaw_alpha"],
+                linestyle=ls,
+                marker="o",
+                markersize=3.5,
+                label=f"{TOKEN_LABELS[tok]} α",
+            )
+        ax_alpha.set_title(f"{REP_LABELS[rep]} — Power-Law Exponent α")
+        ax_alpha.set_xlabel("Layer")
+        ax_alpha.set_ylabel("Decay Exponent α (λ_k ~ k^-α)")
+        ax_alpha.set_xticks(layers if num_layers <= 16 else layers[::2])
+        ax_alpha.grid(alpha=0.25)
+        ax_alpha.legend(fontsize=8)
+
+    fig.suptitle(f"{title_prefix}: Covariance Eigenspectrum & Power-Law Decay", fontsize=13, y=0.995)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+def _plot_geometry_pr_id_anisotropy(
+    out_path: Path,
+    geom: dict[str, dict[str, dict[str, np.ndarray]]],
+    representations: list[str],
+    token_types: list[str],
+    num_layers: int,
+    title_prefix: str,
+) -> None:
+    layers = np.arange(1, num_layers + 1)
+    n_cols = len(token_types)
+    metrics_info = (
+        ("participation_ratio", "Participation Ratio"),
+        ("intrinsic_dim", "Intrinsic Dimension (TwoNN)"),
+        ("anisotropy", "Anisotropy (Mean Cosine Sim)"),
+    )
+    fig, axes = plt.subplots(3, n_cols, figsize=(6.5 * n_cols, 11.0), squeeze=False, sharex=True)
+
+    for row_idx, (metric_key, metric_label) in enumerate(metrics_info):
+        for col_idx, tok in enumerate(token_types):
+            ax = axes[row_idx, col_idx]
+            for rep in representations:
+                ax.plot(
+                    layers,
+                    geom[rep][tok][metric_key],
+                    marker="o",
+                    markersize=3.5,
+                    color=REP_COLORS[rep],
+                    label=REP_LABELS[rep],
+                )
+            ax.set_title(f"{TOKEN_LABELS[tok]} — {metric_label}")
+            ax.set_ylabel(metric_label)
+            ax.grid(alpha=0.25)
+            ax.legend(fontsize=8)
+            if row_idx == 2:
+                ax.set_xlabel("Layer")
+                ax.set_xticks(layers if num_layers <= 16 else layers[::2])
+
+    fig.suptitle(f"{title_prefix}: Participation Ratio, Intrinsic Dimension & Anisotropy", fontsize=13, y=0.995)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+def _plot_similarity_grid(
+    out_path: Path,
+    sim_results: dict[str, dict[str, dict[str, np.ndarray]]],
+    representations: list[str],
+    token_types: list[str],
+    num_layers: int,
+    metric_title: str,
+    ylabel: str,
+    title_prefix: str,
+) -> None:
+    layers = np.arange(1, num_layers + 1)
+    adj_layers = np.arange(2, num_layers + 1)
+    n_rows = len(representations)
+    n_cols = len(token_types) + 1
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5.2 * n_cols, 4.0 * n_rows), squeeze=False)
+
+    for row_idx, rep in enumerate(representations):
+        for col_idx, tok in enumerate(token_types):
+            ax = axes[row_idx, col_idx]
+            mat = sim_results[rep][tok]["matrix"]
+            im = ax.imshow(mat, vmin=0.0, vmax=1.0, cmap="magma", origin="lower")
+            ax.set_title(f"{REP_LABELS[rep]} — {TOKEN_LABELS[tok]}")
+            ax.set_xlabel("Layer")
+            ax.set_ylabel("Layer")
+            tick_idx = np.arange(0, num_layers, max(1, num_layers // 6))
+            ax.set_xticks(tick_idx)
+            ax.set_xticklabels([str(i + 1) for i in tick_idx])
+            ax.set_yticks(tick_idx)
+            ax.set_yticklabels([str(i + 1) for i in tick_idx])
+            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+
+        ax_curve = axes[row_idx, -1]
+        for tok in token_types:
+            ls = "-" if tok == "cls" else "--"
+            data = sim_results[rep][tok]
+            ax_curve.plot(
+                adj_layers,
+                data["adjacent"],
+                linestyle=ls,
+                marker="o",
+                markersize=3.5,
+                label=f"{TOKEN_LABELS[tok]} Adjacent (l, l-1)",
+            )
+            ax_curve.plot(
+                layers,
+                data["to_final"],
+                linestyle=ls,
+                marker="s",
+                markersize=3.0,
+                alpha=0.85,
+                label=f"{TOKEN_LABELS[tok]} Final (l, {num_layers})",
+            )
+        ax_curve.set_title(f"{REP_LABELS[rep]} — Layer Transitions")
+        ax_curve.set_xlabel("Layer l")
+        ax_curve.set_ylabel(ylabel)
+        ax_curve.set_ylim(-0.02, 1.04)
+        ax_curve.set_xticks(layers if num_layers <= 16 else layers[::2])
+        ax_curve.grid(alpha=0.25)
+        ax_curve.legend(fontsize=7)
+
+    fig.suptitle(f"{title_prefix}: {metric_title}", fontsize=13, y=0.995)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+def _plot_cls_to_mean_patch_cka(
+    out_path: Path,
+    cls_patch_cka: dict[str, np.ndarray],
+    representations: list[str],
+    num_layers: int,
+    title_prefix: str,
+) -> None:
+    layers = np.arange(1, num_layers + 1)
+    fig, ax = plt.subplots(figsize=(8.5, 4.8))
+    for rep in representations:
+        ax.plot(
+            layers,
+            cls_patch_cka[rep],
+            marker="o",
+            markersize=4.5,
+            color=REP_COLORS[rep],
+            label=REP_LABELS[rep],
+        )
+    ax.set_title(f"{title_prefix}: Linear CKA Between CLS and Mean Patch Tokens")
+    ax.set_xlabel("Layer")
+    ax.set_ylabel("Linear CKA(CLS_l, MeanPatch_l)")
+    ax.set_ylim(-0.02, 1.04)
+    ax.set_xticks(layers if num_layers <= 16 else layers[::2])
+    ax.grid(alpha=0.25)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+def _plot_cls_patch_cosine_curves(
+    out_path: Path,
+    cos_results: dict[str, dict[str, np.ndarray]],
+    representations: list[str],
+    num_layers: int,
+    title_prefix: str,
+) -> None:
+    layers = np.arange(1, num_layers + 1)
+    fig, axes = plt.subplots(1, 2, figsize=(13.0, 4.8), sharex=True)
+
+    for rep in representations:
+        stats = cos_results[rep]
+        color = REP_COLORS[rep]
+        mean = stats["mean"]
+        std = stats["std"]
+        q = stats["quantiles"]  # 5, 25, 50, 75, 95
+        axes[0].plot(layers, mean, marker="o", markersize=3.5, color=color, label=REP_LABELS[rep])
+        axes[0].fill_between(layers, mean - std, mean + std, color=color, alpha=0.18)
+
+        axes[1].plot(layers, q[:, 2], marker="o", markersize=3.5, color=color, label=f"{REP_LABELS[rep]} (median)")
+        axes[1].fill_between(layers, q[:, 1], q[:, 3], color=color, alpha=0.22)
+
+    axes[0].set_title("Mean ± Std (all samples & patches)")
+    axes[0].set_xlabel("Layer")
+    axes[0].set_ylabel("Cosine Similarity")
+    axes[0].grid(alpha=0.25)
+    axes[0].legend(fontsize=8)
+
+    axes[1].set_title("Median & IQR (25th–75th pct)")
+    axes[1].set_xlabel("Layer")
+    axes[1].set_ylabel("Cosine Similarity")
+    axes[1].grid(alpha=0.25)
+    axes[1].legend(fontsize=8)
+
+    for ax in axes:
+        ax.set_xticks(layers if num_layers <= 16 else layers[::2])
+
+    fig.suptitle(f"{title_prefix}: Cosine Similarity Between CLS and Patch Tokens", fontsize=13, y=0.995)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+def _plot_spatial_layer_grid(
+    out_path: Path,
+    spatial_maps: np.ndarray,
+    title: str,
+    cmap: str,
+    cbar_label: str,
+    vmin: float | None = None,
+    vmax: float | None = None,
+) -> None:
+    """Plot a grid of per-layer (√P x √P) spatial heatmaps."""
+    # spatial_maps shape: (L, G, G)
+    num_layers = int(spatial_maps.shape[0])
+    ncols = min(6, num_layers)
+    nrows = math.ceil(num_layers / ncols)
+    lo = float(spatial_maps.min()) if vmin is None else vmin
+    hi = float(spatial_maps.max()) if vmax is None else vmax
+
+    fig, axes = plt.subplots(nrows, ncols, figsize=(2.4 * ncols + 0.8, 2.3 * nrows + 0.6), squeeze=False)
+    last_im = None
+    for idx in range(nrows * ncols):
+        r, c = divmod(idx, ncols)
+        ax = axes[r, c]
+        if idx < num_layers:
+            last_im = ax.imshow(spatial_maps[idx], cmap=cmap, vmin=lo, vmax=hi)
+            ax.set_title(f"Layer {idx + 1}", fontsize=9)
+        ax.axis("off")
+
+    if last_im is not None:
+        fig.colorbar(last_im, ax=axes.ravel().tolist(), fraction=0.02, pad=0.02, label=cbar_label)
+
+    fig.suptitle(title, fontsize=13, y=0.995)
+    fig.subplots_adjust(top=0.92, right=0.88, hspace=0.25, wspace=0.12)
+    fig.savefig(out_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _plot_attention_layer_head_grid(
+    out_path: Path,
+    attn_lh: np.ndarray,
+    title: str,
+) -> None:
+    """Plot full L x H grid of (√P x √P) CLS->patch attention heatmaps averaged over samples."""
+    # attn_lh shape: (L, H, G, G)
+    num_layers, num_heads, _, _ = attn_lh.shape
+    vmax = float(np.quantile(attn_lh, 0.995))
+    if vmax <= 0.0:
+        vmax = float(attn_lh.max())
+
+    fig, axes = plt.subplots(
+        num_layers,
+        num_heads,
+        figsize=(max(6.0, 1.15 * num_heads), max(4.0, 1.05 * num_layers)),
+        squeeze=False,
+    )
+    last_im = None
+    for l_idx in range(num_layers):
+        for h_idx in range(num_heads):
+            ax = axes[l_idx, h_idx]
+            last_im = ax.imshow(attn_lh[l_idx, h_idx], cmap="inferno", vmin=0.0, vmax=vmax)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            if l_idx == 0:
+                ax.set_title(f"H{h_idx + 1}", fontsize=8)
+            if h_idx == 0:
+                ax.set_ylabel(f"L{l_idx + 1}", fontsize=8, rotation=0, labelpad=14, va="center")
+
+    if last_im is not None:
+        fig.colorbar(last_im, ax=axes.ravel().tolist(), fraction=0.015, pad=0.01, label="Mean CLS→Patch Attention")
+
+    fig.suptitle(title, fontsize=13, y=0.995)
+    fig.subplots_adjust(top=0.95, right=0.91, hspace=0.08, wspace=0.08)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _plot_attention_entropy(
+    out_path: Path,
+    attn_stats: dict[str, np.ndarray],
+    num_layers: int,
+    num_heads: int,
+    num_patches: int,
+    title_prefix: str,
+) -> None:
+    layers = np.arange(1, num_layers + 1)
+    max_ent = math.log(float(num_patches))
+    ent_mean_l = attn_stats["entropy_mean_l"]
+    ent_std_l = attn_stats["entropy_std_l"]
+    ent_mean_lh = attn_stats["entropy_mean_lh"]
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.0))
+    ax_line, ax_heat = axes
+
+    ax_line.plot(layers, ent_mean_l, marker="o", color="#1f77b4", label="Mean across samples & heads")
+    ax_line.fill_between(layers, ent_mean_l - ent_std_l, ent_mean_l + ent_std_l, color="#1f77b4", alpha=0.2)
+    ax_line.axhline(max_ent, color="#555555", linestyle="--", linewidth=1.0, label=f"Uniform max ln({num_patches})={max_ent:.2f}")
+    ax_line.set_title("Layer-wise CLS→Patch Attention Entropy (re-normalized)")
+    ax_line.set_xlabel("Layer")
+    ax_line.set_ylabel("Entropy (nats)")
+    ax_line.set_xticks(layers if num_layers <= 16 else layers[::2])
+    ax_line.grid(alpha=0.25)
+    ax_line.legend(fontsize=8)
+
+    im = ax_heat.imshow(ent_mean_lh.T, aspect="auto", origin="lower", cmap="viridis", vmin=0.0, vmax=max_ent)
+    ax_heat.set_title("Per-(Layer, Head) Mean Attention Entropy")
+    ax_heat.set_xlabel("Layer")
+    ax_heat.set_ylabel("Head")
+    ax_heat.set_xticks(np.arange(0, num_layers, max(1, num_layers // 8)))
+    ax_heat.set_xticklabels([str(i + 1) for i in np.arange(0, num_layers, max(1, num_layers // 8))])
+    ax_heat.set_yticks(np.arange(num_heads))
+    ax_heat.set_yticklabels([str(h + 1) for h in range(num_heads)], fontsize=8)
+    fig.colorbar(im, ax=ax_heat, fraction=0.046, pad=0.04, label="Entropy (nats)")
+
+    fig.suptitle(f"{title_prefix}: CLS→Patch Attention Entropy", fontsize=13, y=0.995)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Main Orchestrator
+# ---------------------------------------------------------------------------
+
+
+def analyze_features(
+    features_dir: Path,
+    output_dir: Path = DEFAULT_OUTPUT_ROOT,
+    run_name: str | None = None,
+    representations: list[str] | None = None,
+    token_types: list[str] | None = None,
+    metric_norm: str = "l2",
+    knn_ks: list[int] | None = None,
+    knn_batch_size: int = DEFAULT_KNN_BATCH_SIZE,
+    id_samples: int = DEFAULT_ID_SAMPLES,
+    attn_chunk_size: int = DEFAULT_ATTN_CHUNK_SIZE,
+    spectrum_fit_min_rank: int = DEFAULT_SPECTRUM_FIT_MIN_RANK,
+    spectrum_fit_max_rank: int = DEFAULT_SPECTRUM_FIT_MAX_RANK,
+    seed: int = DEFAULT_SEED,
+    overwrite: bool = False,
+) -> Path:
+    """Compute all 10 layer-wise metrics across hook points and save metrics.npz, summary.json, and plots."""
+    if not features_dir.is_dir():
+        raise FileNotFoundError(f"Features directory '{features_dir}' does not exist.")
+    if metric_norm not in METRIC_NORMS:
+        raise ValueError(f"Invalid metric_norm '{metric_norm}'. Expected one of {METRIC_NORMS}.")
+    if knn_batch_size < 1 or attn_chunk_size < 1:
+        raise ValueError("Batch/chunk sizes must be >= 1.")
+
+    reps = list(REPRESENTATION_NAMES) if representations is None else list(dict.fromkeys(representations))
+    toks = list(TOKEN_TYPES) if token_types is None else list(dict.fromkeys(token_types))
+    ks = sorted(set(DEFAULT_KNN_KS if knn_ks is None else knn_ks))
+    for rep in reps:
+        if rep not in REPRESENTATION_NAMES:
+            raise ValueError(f"Unsupported representation '{rep}'. Expected {REPRESENTATION_NAMES}.")
+    for tok in toks:
+        if tok not in TOKEN_TYPES:
+            raise ValueError(f"Unsupported token type '{tok}'. Expected {TOKEN_TYPES}.")
+
+    set_seed(seed)
+    device = get_device()
+    manifest = _load_manifest(features_dir)
+    _validate_feature_files(features_dir, manifest, reps, toks)
+
+    dataset_name = str(manifest["dataset_name"])
+    model_name = str(manifest["model_name"])
+    num_samples = int(manifest["num_samples"])
+    num_layers = int(manifest["num_layers"])
+    embed_dim = int(manifest["embed_dim"])
+    num_heads = int(manifest["num_heads"])
+    num_patches = int(manifest["num_patches"])
+    grid_size = math.isqrt(num_patches)
+
+    resolved_run_name = run_name if run_name is not None else f"{dataset_name}_{model_name}"
+    run_dir = output_dir / resolved_run_name
+    plots_dir = run_dir / "plots"
+    final_summary_path = run_dir / "summary.json"
+    final_metrics_path = run_dir / "metrics.npz"
+
+    if not overwrite and (final_summary_path.exists() or final_metrics_path.exists()):
+        raise FileExistsError(
+            f"Analysis output already exists in '{run_dir}'. Pass --overwrite to replace."
+        )
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    plots_dir.mkdir(parents=True, exist_ok=True)
+    tmp_metrics_path = run_dir / "metrics.tmp.npz"
+    tmp_summary_path = run_dir / "summary.tmp.json"
+    for tmp_path in (tmp_metrics_path, tmp_summary_path):
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+    print(
+        f"Analyzing '{dataset_name}' / '{model_name}' (N={num_samples}, L={num_layers}, D={embed_dim}, "
+        f"H={num_heads}, P={num_patches}) -> '{run_dir}' [device={device}, knn_ks={ks}]"
+    )
+
+    npz_payload: dict[str, np.ndarray] = {}
+    norm_results: dict[str, dict[str, np.ndarray]] = {}
+    geom_results: dict[str, dict[str, dict[str, np.ndarray]]] = {}
+    cka_results: dict[str, dict[str, dict[str, np.ndarray]]] = {}
+    knn_results_by_k: dict[int, dict[str, dict[str, dict[str, np.ndarray]]]] = {k: {} for k in ks}
+    cls_patch_cka_results: dict[str, np.ndarray] = {}
+    cos_results: dict[str, dict[str, np.ndarray]] = {}
+
+    try:
+        # 1. Norms, Cosine similarity, Geometry, CKA, Mutual k-NN, CLS<->MeanPatch CKA per representation
+        for rep in reps:
+            print(f"  [rep={rep}] Computing norms and CLS-vs-patch cosine statistics...")
+            norm_stats = compute_norm_quantiles(
+                cls_norm_path=features_dir / f"cls_norm_{rep}.npy",
+                patch_norm_path=features_dir / f"patch_norm_{rep}.npy",
+                num_layers=num_layers,
+            )
+            norm_results[rep] = norm_stats
+            for k_name, arr in norm_stats.items():
+                npz_payload[f"{rep}_norm_{k_name}"] = arr
+
+            cos_stats = compute_cls_patch_cosine_stats(
+                cos_path=features_dir / f"cls_patch_cosine_{rep}.npy",
+                num_layers=num_layers,
+                grid_size=grid_size,
+            )
+            cos_results[rep] = cos_stats
+            for k_name, arr in cos_stats.items():
+                npz_payload[f"{rep}_cls_patch_cos_{k_name}"] = arr
+
+            print(f"  [rep={rep}] Computing CLS-to-Mean-Patch CKA...")
+            cls_patch_cka = compute_cls_to_mean_patch_cka(
+                cls_path=features_dir / f"cls_{rep}.npy",
+                patch_mean_path=features_dir / f"patch_mean_{rep}.npy",
+                num_layers=num_layers,
+                device=device,
+            )
+            cls_patch_cka_results[rep] = cls_patch_cka
+            npz_payload[f"{rep}_cls_to_mean_patch_cka"] = cls_patch_cka
+
+            geom_results[rep] = {}
+            cka_results[rep] = {}
+            for k in ks:
+                knn_results_by_k[k][rep] = {}
+
+            for tok in toks:
+                arr_path = features_dir / f"{tok}_{rep}.npy"
+                print(f"  [rep={rep}, tok={tok}] Computing spectral metrics, PR, TwoNN ID, Anisotropy...")
+                mm = np.load(arr_path, mmap_mode="r")
+                try:
+                    eigvals_all = np.empty((num_layers, embed_dim), dtype=np.float64)
+                    spec_ent = np.empty(num_layers, dtype=np.float64)
+                    spec_ent_norm = np.empty(num_layers, dtype=np.float64)
+                    eff_rank = np.empty(num_layers, dtype=np.float64)
+                    part_ratio = np.empty(num_layers, dtype=np.float64)
+                    alpha_arr = np.empty(num_layers, dtype=np.float64)
+                    r2_arr = np.empty(num_layers, dtype=np.float64)
+                    id_arr = np.empty(num_layers, dtype=np.float64)
+                    aniso_arr = np.empty(num_layers, dtype=np.float64)
+
+                    for layer_idx in range(num_layers):
+                        x_layer = np.asarray(mm[:, layer_idx, :], dtype=np.float32)
+                        s_res = compute_spectral_metrics(
+                            x_layer,
+                            fit_min_rank=spectrum_fit_min_rank,
+                            fit_max_rank=spectrum_fit_max_rank,
+                        )
+                        eigvals_all[layer_idx] = s_res["eigvals"]
+                        spec_ent[layer_idx] = s_res["spectral_entropy"]
+                        spec_ent_norm[layer_idx] = s_res["spectral_entropy_norm"]
+                        eff_rank[layer_idx] = s_res["effective_rank"]
+                        part_ratio[layer_idx] = s_res["participation_ratio"]
+                        alpha_arr[layer_idx] = s_res["powerlaw_alpha"]
+                        r2_arr[layer_idx] = s_res["powerlaw_r2"]
+
+                        aniso_arr[layer_idx] = compute_anisotropy(x_layer)
+                        id_arr[layer_idx] = compute_twonn_intrinsic_dim(
+                            x_layer,
+                            max_samples=id_samples,
+                            seed=seed,
+                            batch_size=knn_batch_size,
+                            device=device,
+                        )
+                finally:
+                    del mm
+
+                tok_geom = {
+                    "eigvals": eigvals_all,
+                    "spectral_entropy": spec_ent,
+                    "spectral_entropy_norm": spec_ent_norm,
+                    "effective_rank": eff_rank,
+                    "participation_ratio": part_ratio,
+                    "powerlaw_alpha": alpha_arr,
+                    "powerlaw_r2": r2_arr,
+                    "intrinsic_dim": id_arr,
+                    "anisotropy": aniso_arr,
+                }
+                geom_results[rep][tok] = tok_geom
+                for k_name, val in tok_geom.items():
+                    npz_payload[f"{rep}_{tok}_{k_name}"] = val
+
+                print(f"  [rep={rep}, tok={tok}] Computing Linear CKA matrix...")
+                cka_res = compute_linear_cka_matrix(arr_path, num_layers=num_layers, device=device)
+                cka_results[rep][tok] = cka_res
+                for k_name, val in cka_res.items():
+                    npz_payload[f"{rep}_{tok}_cka_{k_name}"] = val
+
+                print(f"  [rep={rep}, tok={tok}] Computing Mutual k-NN overlaps (ks={ks}, norm={metric_norm})...")
+                knn_res = compute_mutual_knn_overlaps(
+                    arr_path,
+                    num_layers=num_layers,
+                    knn_ks=ks,
+                    metric_norm=metric_norm,
+                    batch_size=knn_batch_size,
+                    device=device,
+                )
+                for k in ks:
+                    knn_results_by_k[k][rep][tok] = knn_res[k]
+                    for k_name, val in knn_res[k].items():
+                        npz_payload[f"{rep}_{tok}_knn{k}_{k_name}"] = val
+
+        # 2. CLS -> Patch Attention Heatmaps & Entropy
+        print("  [attention] Streaming cls_to_patch_attn.npy for heatmaps and entropy...")
+        attn_stats = compute_attention_stats(
+            attn_path=features_dir / "cls_to_patch_attn.npy",
+            num_layers=num_layers,
+            num_heads=num_heads,
+            num_patches=num_patches,
+            grid_size=grid_size,
+            chunk_size=attn_chunk_size,
+        )
+        for k_name, val in attn_stats.items():
+            npz_payload[f"attn_{k_name}"] = val
+
+        # 3. Generate Plots
+        title_prefix = f"{dataset_name} ({model_name})"
+        print("  [plots] Rendering figures...")
+        _plot_token_norms_candle(
+            plots_dir / "01_token_norms_candle.png",
+            norm_results,
+            reps,
+            num_layers,
+            title_prefix,
+        )
+        _plot_spectral_entropy_and_erank(
+            plots_dir / "02_spectral_entropy_effective_rank.png",
+            geom_results,
+            reps,
+            toks,
+            num_layers,
+            title_prefix,
+        )
+        _plot_covariance_spectrum_and_powerlaw(
+            plots_dir / "03_covariance_spectrum_powerlaw.png",
+            geom_results,
+            reps,
+            toks,
+            num_layers,
+            title_prefix,
+        )
+        _plot_geometry_pr_id_anisotropy(
+            plots_dir / "04_geometry_pr_id_anisotropy.png",
+            geom_results,
+            reps,
+            toks,
+            num_layers,
+            title_prefix,
+        )
+        _plot_similarity_grid(
+            plots_dir / "05_linear_cka.png",
+            cka_results,
+            reps,
+            toks,
+            num_layers,
+            metric_title="Linear CKA Structural Similarity",
+            ylabel="Linear CKA",
+            title_prefix=title_prefix,
+        )
+        for k in ks:
+            _plot_similarity_grid(
+                plots_dir / f"06_mutual_knn_overlap_k{k}.png",
+                knn_results_by_k[k],
+                reps,
+                toks,
+                num_layers,
+                metric_title=f"Mutual {k}-NN Overlap ({metric_norm} norm)",
+                ylabel=f"Mutual {k}-NN Overlap",
+                title_prefix=title_prefix,
+            )
+        _plot_cls_to_mean_patch_cka(
+            plots_dir / "07_cls_to_mean_patch_cka.png",
+            cls_patch_cka_results,
+            reps,
+            num_layers,
+            title_prefix,
+        )
+        _plot_cls_patch_cosine_curves(
+            plots_dir / "08a_cls_patch_cosine_curves.png",
+            cos_results,
+            reps,
+            num_layers,
+            title_prefix,
+        )
+        for rep in reps:
+            _plot_spatial_layer_grid(
+                plots_dir / f"08b_cls_patch_cosine_heatmaps_{rep}.png",
+                cos_results[rep]["spatial_mean"],
+                title=f"{title_prefix}: {REP_LABELS[rep]} — Mean CLS-vs-Patch Cosine Similarity",
+                cmap="coolwarm",
+                cbar_label="Cosine Similarity",
+            )
+        _plot_spatial_layer_grid(
+            plots_dir / "09a_cls_patch_attention_per_layer.png",
+            attn_stats["attn_mean_per_layer"],
+            title=f"{title_prefix}: CLS→Patch Attention per Layer (mean over samples & heads)",
+            cmap="inferno",
+            cbar_label="Attention Probability",
+            vmin=0.0,
+        )
+        _plot_attention_layer_head_grid(
+            plots_dir / "09b_cls_patch_attention_per_layer_head.png",
+            attn_stats["attn_mean_per_layer_head"],
+            title=f"{title_prefix}: CLS→Patch Attention per Layer × Head (mean over samples)",
+        )
+        _plot_attention_entropy(
+            plots_dir / "10_attention_entropy.png",
+            attn_stats,
+            num_layers,
+            num_heads,
+            num_patches,
+            title_prefix,
+        )
+
+        # 4. Save metrics.npz and summary.json atomically
+        np.savez(tmp_metrics_path, **npz_payload)
+
+        summary: dict[str, Any] = {
+            "run_name": resolved_run_name,
+            "features_dir": str(features_dir),
+            "output_dir": str(run_dir),
+            "dataset_name": dataset_name,
+            "model_name": model_name,
+            "num_samples": num_samples,
+            "num_layers": num_layers,
+            "embed_dim": embed_dim,
+            "num_heads": num_heads,
+            "num_patches": num_patches,
+            "representations": reps,
+            "token_types": toks,
+            "metric_norm": metric_norm,
+            "knn_ks": ks,
+            "id_samples": min(id_samples, num_samples),
+            "spectrum_fit_min_rank": spectrum_fit_min_rank,
+            "spectrum_fit_max_rank": spectrum_fit_max_rank,
+            "effective_rank_definition": "roy_vetterli_covariance_eigenvalues",
+            "attention_entropy_definition": "renormalized_over_P_patches_nats",
+            "seed": seed,
+            "created_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "layerwise_summary": {
+                rep: {
+                    "cls_to_mean_patch_cka": cls_patch_cka_results[rep].tolist(),
+                    "cls_patch_cosine_mean": cos_results[rep]["mean"].tolist(),
+                    "tokens": {
+                        tok: {
+                            "spectral_entropy": geom_results[rep][tok]["spectral_entropy"].tolist(),
+                            "effective_rank": geom_results[rep][tok]["effective_rank"].tolist(),
+                            "powerlaw_alpha": geom_results[rep][tok]["powerlaw_alpha"].tolist(),
+                            "participation_ratio": geom_results[rep][tok]["participation_ratio"].tolist(),
+                            "intrinsic_dim": geom_results[rep][tok]["intrinsic_dim"].tolist(),
+                            "anisotropy": geom_results[rep][tok]["anisotropy"].tolist(),
+                            "cka_to_final": cka_results[rep][tok]["to_final"].tolist(),
+                        }
+                        for tok in toks
+                    },
+                }
+                for rep in reps
+            },
+            "attention_entropy_mean_per_layer": attn_stats["entropy_mean_l"].tolist(),
+            "attention_entropy_norm_mean_per_layer": attn_stats["entropy_norm_mean_l"].tolist(),
+        }
+
+        with tmp_summary_path.open("w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2, sort_keys=True)
+            f.write("\n")
+
+        os.replace(tmp_metrics_path, final_metrics_path)
+        os.replace(tmp_summary_path, final_summary_path)
+    except Exception as exc:
+        print(f"Error analyzing features in '{features_dir}': {exc}")
+        traceback.print_exc()
+        for tmp_path in (tmp_metrics_path, tmp_summary_path):
+            if tmp_path.exists():
+                tmp_path.unlink()
+        raise
+
+    print(f"Analysis complete for '{resolved_run_name}'. Saved metrics and plots to '{run_dir}'.")
+    return run_dir
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Compute layer-wise geometric, similarity, and attention metrics from extracted features "
+            "and render plots."
+        )
+    )
+    parser.add_argument(
+        "--features-dir",
+        type=Path,
+        required=True,
+        help="Path to one extracted feature directory containing manifest.json and .npy files.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_OUTPUT_ROOT,
+        help=f"Root directory for run folders (default: {DEFAULT_OUTPUT_ROOT}).",
+    )
+    parser.add_argument(
+        "--run-name",
+        type=str,
+        default=None,
+        help="Subfolder name under --output-dir (default: <dataset_name>_<model_name>).",
+    )
+    parser.add_argument(
+        "--representations",
+        nargs="+",
+        choices=REPRESENTATION_NAMES,
+        default=list(REPRESENTATION_NAMES),
+        help=f"Hook points to analyze (default: {' '.join(REPRESENTATION_NAMES)}).",
+    )
+    parser.add_argument(
+        "--token-types",
+        nargs="+",
+        choices=TOKEN_TYPES,
+        default=list(TOKEN_TYPES),
+        help=f"Token types to analyze (default: {' '.join(TOKEN_TYPES)}).",
+    )
+    parser.add_argument(
+        "--metric-norm",
+        type=str,
+        choices=METRIC_NORMS,
+        default="l2",
+        help="Normalization applied before cosine k-NN (default: l2).",
+    )
+    parser.add_argument(
+        "--knn-ks",
+        nargs="+",
+        type=int,
+        default=list(DEFAULT_KNN_KS),
+        help=f"Neighbor counts k for Mutual k-NN overlap (default: {' '.join(map(str, DEFAULT_KNN_KS))}).",
+    )
+    parser.add_argument(
+        "--knn-batch-size",
+        type=int,
+        default=DEFAULT_KNN_BATCH_SIZE,
+        help=f"Batch size for GPU/CPU distance & k-NN computation (default: {DEFAULT_KNN_BATCH_SIZE}).",
+    )
+    parser.add_argument(
+        "--id-samples",
+        type=int,
+        default=DEFAULT_ID_SAMPLES,
+        help=f"Seeded subsample size for TwoNN intrinsic dimension (default: {DEFAULT_ID_SAMPLES}).",
+    )
+    parser.add_argument(
+        "--attn-chunk-size",
+        type=int,
+        default=DEFAULT_ATTN_CHUNK_SIZE,
+        help=f"Sample chunk size when streaming cls_to_patch_attn.npy (default: {DEFAULT_ATTN_CHUNK_SIZE}).",
+    )
+    parser.add_argument(
+        "--spectrum-fit-min-rank",
+        type=int,
+        default=DEFAULT_SPECTRUM_FIT_MIN_RANK,
+        help=f"Minimum rank k for power-law fit (default: {DEFAULT_SPECTRUM_FIT_MIN_RANK}).",
+    )
+    parser.add_argument(
+        "--spectrum-fit-max-rank",
+        type=int,
+        default=DEFAULT_SPECTRUM_FIT_MAX_RANK,
+        help=f"Maximum rank k for power-law fit (default: {DEFAULT_SPECTRUM_FIT_MAX_RANK}).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help=f"Global random seed (default: {DEFAULT_SEED}).",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Overwrite existing analysis outputs if present.",
+    )
+    return parser.parse_args(argv)
+
+
+def main() -> None:
+    """CLI entry point."""
+    args = parse_args()
+    analyze_features(
+        features_dir=args.features_dir,
+        output_dir=args.output_dir,
+        run_name=args.run_name,
+        representations=args.representations,
+        token_types=args.token_types,
+        metric_norm=args.metric_norm,
+        knn_ks=args.knn_ks,
+        knn_batch_size=args.knn_batch_size,
+        id_samples=args.id_samples,
+        attn_chunk_size=args.attn_chunk_size,
+        spectrum_fit_min_rank=args.spectrum_fit_min_rank,
+        spectrum_fit_max_rank=args.spectrum_fit_max_rank,
+        seed=args.seed,
+        overwrite=args.overwrite,
+    )
+
+
+if __name__ == "__main__":
+    main()
