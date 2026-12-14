@@ -53,6 +53,56 @@ Compute representation geometry, Linear CKA, Mutual k-NN overlaps (`k=2, 20`), C
 sbatch jobs/analyze_layerwise.sbatch /p/project1/hai_1421/shared/group4/data/features/acevedo/dinobloom_l
 ```
 
+Existing runs can be replotted from saved `metrics.npz` and `summary.json` without recomputing metrics:
+
+```bash
+python src/analyze_layerwise.py --replot-dir /p/project1/hai_1421/<user>/results/runs/acevedo_dinobloom_l
+```
+
+---
+
+## 6. Downstream Evaluation per Layer
+
+Evaluate every layer's CLS, mean patch, and CLS+mean patch representations across weighted 1-NN/20-NN, k-NN retrieval (`Precision@k` / `Recall@k`), L2 linear probe, 1-hidden-layer MLP, rare-class (bottom-25%) Tail-F1, and 5-/20-shot probing on a deterministic 80/20 leak-free split, saving `metrics.npz`, `summary.json`, and `plots/` under `/p/project1/hai_1421/<user>/results/runs/<dataset_name>_<model_name>_downstream/`:
+
+```bash
+sbatch jobs/eval_downstream.sbatch /p/project1/hai_1421/shared/group4/data/features/acevedo/dinobloom_l
+```
+
+Optional forwarded flags include `--label-key labels_fine` (for Acevedo's 13 fine classes) and `--representations attn ffn block` (defaults to `block` only).
+
+---
+
+## 7. Metric-to-Downstream Correlation & Gain Analysis
+
+Compute Spearman rank correlations (full depth and second half of layers) and Gain-over-Last-Layer heatmaps across label-free metrics × downstream tasks for `cls` and `patch_mean`, saving outputs under `<output_dir>/<dataset_name>_<model_name>_correlation/`:
+
+```bash
+python src/correlate_metrics_downstream.py \
+  --analysis-dir /p/project1/hai_1421/<user>/results/runs/acevedo_dinobloom_l \
+  --downstream-dir /p/project1/hai_1421/<user>/results/runs/acevedo_dinobloom_l_downstream \
+  --output-dir /p/project1/hai_1421/<user>/results/runs
+```
+
+---
+
+## 8. Leave-One-Dataset-Out (LODO) Layer Selection
+
+Run Leave-One-Dataset-Out validation across all datasets (defaulting to `--layer-range second_half`, `--representations block`, and excluding monotonic final-layer metrics unless `--include-monotonic` is passed), writing `report.txt`, `summary.json`, `lodo_results.npz`, and per-fold + averaged heatmaps (`plots/fold_<dataset>/`, `plots/avg/`) directly into `--output-dir`:
+
+```bash
+python src/lodo_layer_selection.py \
+  --analysis-dirs \
+    /p/project1/hai_1421/<user>/results/runs/acevedo_dinobloom_l \
+    /p/project1/hai_1421/<user>/results/runs/ku_optofil_pbc_dinobloom_l \
+    /p/project1/hai_1421/<user>/results/runs/mll23_dinobloom_l \
+  --downstream-dirs \
+    /p/project1/hai_1421/<user>/results/runs/acevedo_dinobloom_l_downstream \
+    /p/project1/hai_1421/<user>/results/runs/ku_optofil_pbc_dinobloom_l_downstream \
+    /p/project1/hai_1421/<user>/results/runs/mll23_dinobloom_l_downstream \
+  --output-dir /p/project1/hai_1421/<user>/results/runs/dinobloom_l_lodo
+```
+
 ---
 
 ## Project Structure
@@ -65,6 +115,7 @@ sbatch jobs/analyze_layerwise.sbatch /p/project1/hai_1421/shared/group4/data/fea
 ├── notebooks/
 ├── jobs/
 │   ├── analyze_layerwise.sbatch
+│   ├── eval_downstream.sbatch
 │   ├── extract_layerwise.sbatch
 │   ├── job_template.sbatch
 │   └── preprocess_dataset.sbatch
@@ -74,9 +125,10 @@ sbatch jobs/analyze_layerwise.sbatch /p/project1/hai_1421/shared/group4/data/fea
 │   └── setup_external.sh
 ├── src/
 │   ├── analyze_layerwise.py
-│   └── extract_layerwise.py
-├── tests/
-│   └── test_analyze_layerwise.py
+│   ├── correlate_metrics_downstream.py
+│   ├── eval_downstream.py
+│   ├── extract_layerwise.py
+│   └── lodo_layer_selection.py
 ├── README.md
 └── requirements.txt
 ```
