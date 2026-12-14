@@ -740,7 +740,7 @@ def _render_slice_plots(
     label_keys: dict[str, str],
     layer_range: str,
 ) -> None:
-    """Render all 4 heatmaps per fold and for the 3-fold average."""
+    """Render Gain vs Last Layer (01) and Top-3 Layer Hit Rate (02) heatmaps per fold and for the fold average."""
     task_labels = res["task_labels"]
     metric_labels = res["metric_labels"]
     cand_layers = res["candidate_layers"]
@@ -786,29 +786,7 @@ def _render_slice_plots(
             train_oracle_label=tr_oracle_lbl,
         )
         _plot_lodo_heatmap(
-            fold_dir / f"{rep_prefix}02_gain_vs_train_oracle_{score_type}_{tok}.png",
-            fold["gain_vs_train_oracle"],
-            fold["auto_gain_vs_train_oracle"],
-            row_labels,
-            col_labels,
-            title=f"Gain vs Train Oracle (L{fold['train_oracle_layer']}) — {score_title}\n{subtitle}",
-            cbar_label=f"Score Gain vs L{fold['train_oracle_layer']}",
-            mode="diverging",
-        )
-        _plot_lodo_heatmap(
-            fold_dir / f"{rep_prefix}03_gain_vs_test_oracle_{score_type}_{tok}.png",
-            fold["gain_vs_test_oracle"],
-            fold["auto_gain_vs_test_oracle"],
-            row_labels,
-            col_labels,
-            title=f"Gain vs Per-Task Test Oracle — {score_title}\n{subtitle}",
-            cbar_label="Score Diff vs Test Oracle (≤ 0)",
-            mode="nonpos",
-            train_oracle_row=fold["train_oracle_gain_vs_test_oracle"],
-            train_oracle_label=tr_oracle_lbl,
-        )
-        _plot_lodo_heatmap(
-            fold_dir / f"{rep_prefix}04_top3_hit_rate_{score_type}_{tok}.png",
+            fold_dir / f"{rep_prefix}02_top3_hit_rate_{score_type}_{tok}.png",
             fold["top3_hit"],
             fold["auto_top3_hit"],
             row_labels,
@@ -861,29 +839,7 @@ def _render_slice_plots(
         train_oracle_label=avg_tr_oracle_lbl,
     )
     _plot_lodo_heatmap(
-        avg_dir / f"{rep_prefix}02_gain_vs_train_oracle_{score_type}_{tok}.png",
-        avg["gain_vs_train_oracle"],
-        avg["auto_gain_vs_train_oracle"],
-        avg_row_labels,
-        avg_col_labels,
-        title=f"Mean Gain vs Train Oracle — {score_title}\n{avg_subtitle}",
-        cbar_label="Mean Score Gain vs Train Oracle",
-        mode="diverging",
-    )
-    _plot_lodo_heatmap(
-        avg_dir / f"{rep_prefix}03_gain_vs_test_oracle_{score_type}_{tok}.png",
-        avg["gain_vs_test_oracle"],
-        avg["auto_gain_vs_test_oracle"],
-        avg_row_labels,
-        avg_col_labels,
-        title=f"Mean Gain vs Per-Task Test Oracle — {score_title}\n{avg_subtitle}",
-        cbar_label="Mean Diff vs Test Oracle (≤ 0)",
-        mode="nonpos",
-        train_oracle_row=avg["train_oracle_gain_vs_test_oracle"],
-        train_oracle_label=avg_tr_oracle_lbl,
-    )
-    _plot_lodo_heatmap(
-        avg_dir / f"{rep_prefix}04_top3_hit_rate_{score_type}_{tok}.png",
+        avg_dir / f"{rep_prefix}02_top3_hit_rate_{score_type}_{tok}.png",
         avg["top3_hit"],
         avg["auto_top3_hit"],
         avg_row_labels,

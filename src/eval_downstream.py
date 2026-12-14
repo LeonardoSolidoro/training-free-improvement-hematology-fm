@@ -406,12 +406,15 @@ def evaluate_linear_probe(
     rare_class_indices: np.ndarray,
     c_grid: list[float],
     device: torch.device,
+    standardize: bool = True,
 ) -> dict[str, Any]:
     """Tune L2 strength C on inner val split, refit on full train, and evaluate on test."""
-    x_fit_d, x_val_d = _standardize_fit_transform(
-        x_train_fit.to(device=device, dtype=torch.float32),
-        x_val.to(device=device, dtype=torch.float32),
-    )
+    x_fit_dev = x_train_fit.to(device=device, dtype=torch.float32)
+    x_val_dev = x_val.to(device=device, dtype=torch.float32)
+    if standardize:
+        x_fit_d, x_val_d = _standardize_fit_transform(x_fit_dev, x_val_dev)
+    else:
+        x_fit_d, x_val_d = x_fit_dev, x_val_dev
     y_fit_t = torch.from_numpy(y_train_fit).to(device=device, dtype=torch.long)
 
     best_c = float(c_grid[0])
@@ -425,10 +428,12 @@ def evaluate_linear_probe(
             best_val_wf1 = val_wf1
             best_c = float(c_val)
 
-    x_full_d, x_test_d = _standardize_fit_transform(
-        x_train_full.to(device=device, dtype=torch.float32),
-        x_test.to(device=device, dtype=torch.float32),
-    )
+    x_full_dev = x_train_full.to(device=device, dtype=torch.float32)
+    x_test_dev = x_test.to(device=device, dtype=torch.float32)
+    if standardize:
+        x_full_d, x_test_d = _standardize_fit_transform(x_full_dev, x_test_dev)
+    else:
+        x_full_d, x_test_d = x_full_dev, x_test_dev
     y_full_t = torch.from_numpy(y_train_full).to(device=device, dtype=torch.long)
     final_clf = _fit_logreg_lbfgs(x_full_d, y_full_t, num_classes=num_classes, c_val=best_c)
 
@@ -475,14 +480,17 @@ def evaluate_mlp_probe(
     batch_size: int,
     seed: int,
     device: torch.device,
+    standardize: bool = True,
 ) -> dict[str, Any]:
     """Train a 1-hidden-layer MLP on train_fit, select best checkpoint on val, and evaluate on test."""
     set_seed(seed)
-    x_fit_d, x_val_d, x_test_d = _standardize_fit_transform(
-        x_train_fit.to(device=device, dtype=torch.float32),
-        x_val.to(device=device, dtype=torch.float32),
-        x_test.to(device=device, dtype=torch.float32),
-    )
+    x_fit_dev = x_train_fit.to(device=device, dtype=torch.float32)
+    x_val_dev = x_val.to(device=device, dtype=torch.float32)
+    x_test_dev = x_test.to(device=device, dtype=torch.float32)
+    if standardize:
+        x_fit_d, x_val_d, x_test_d = _standardize_fit_transform(x_fit_dev, x_val_dev, x_test_dev)
+    else:
+        x_fit_d, x_val_d, x_test_d = x_fit_dev, x_val_dev, x_test_dev
     y_fit_t = torch.from_numpy(y_train_fit).to(device=device, dtype=torch.long)
     n_fit, in_dim = x_fit_d.shape
 
@@ -844,6 +852,7 @@ def _plot_best_layer_table(
     shots: list[int],
     num_layers: int,
     title_prefix: str,
+    include_trained_probes: bool = True,
 ) -> None:
     """Plot per-representation Score x Task summary tables showing best layer and best score."""
     cls_scores: tuple[tuple[str, str], ...] = (
@@ -851,9 +860,10 @@ def _plot_best_layer_table(
         ("weighted_f1", "Weighted F1"),
         ("tail_f1", "Tail-Class F1"),
     )
+    trained_tasks: list[tuple[str, str]] = [("Linear Probe", "linear"), ("MLP", "mlp")] if include_trained_probes else []
     cls_tasks: list[tuple[str, str]] = (
         [(f"{k}-NN", f"knn_{k}") for k in knn_ks]
-        + [("Linear Probe", "linear"), ("MLP", "mlp")]
+        + trained_tasks
         + [(f"{s}-Shot", f"fewshot_{s}") for s in shots]
     )
     ret_scores: tuple[tuple[str, str], ...] = (
@@ -948,22 +958,24 @@ def _render_rep_plots(
     rare_class_indices: np.ndarray,
     num_layers: int,
     title_prefix: str,
+    include_trained_probes: bool = True,
 ) -> None:
-    """Render all 7 downstream plots for a single hook representation."""
+    """Render downstream plots for a single hook representation (optionally skipping Linear/MLP plots)."""
     plots_dir.mkdir(parents=True, exist_ok=True)
     _plot_knn_classification(plots_dir / f"{prefix}01_knn_classification_per_layer.png", rep_results, ks, num_layers, title_prefix)
     _plot_knn_retrieval(plots_dir / f"{prefix}02_knn_retrieval_per_layer.png", rep_results, ret_ks, num_layers, title_prefix)
-    _plot_linear_and_mlp(plots_dir / f"{prefix}03_linear_probe_and_mlp_per_layer.png", rep_results, num_layers, title_prefix)
-    _plot_all_probes_comparison(plots_dir / f"{prefix}04_all_probes_comparison.png", rep_results, ks, num_layers, title_prefix)
-    _plot_rare_class_performance(
-        plots_dir / f"{prefix}05_rare_class_performance.png",
-        rep_results,
-        ks,
-        class_names,
-        rare_class_indices,
-        num_layers,
-        title_prefix,
-    )
+    if include_trained_probes:
+        _plot_linear_and_mlp(plots_dir / f"{prefix}03_linear_probe_and_mlp_per_layer.png", rep_results, num_layers, title_prefix)
+        _plot_all_probes_comparison(plots_dir / f"{prefix}04_all_probes_comparison.png", rep_results, ks, num_layers, title_prefix)
+        _plot_rare_class_performance(
+            plots_dir / f"{prefix}05_rare_class_performance.png",
+            rep_results,
+            ks,
+            class_names,
+            rare_class_indices,
+            num_layers,
+            title_prefix,
+        )
     _plot_fewshot_probing(
         plots_dir / f"{prefix}06_fewshot_probing_per_layer.png",
         rep_results,
@@ -980,6 +992,7 @@ def _render_rep_plots(
         shots,
         num_layers,
         title_prefix,
+        include_trained_probes=include_trained_probes,
     )
 
 
@@ -1024,7 +1037,7 @@ def replot_from_run(run_dir: Path) -> Path:
 
             num_layers = int(rep_results[IMAGE_REP_NAMES[0]]["linear_accuracy"].shape[0])
             prefix = "" if len(reps) == 1 else f"{rep}_"
-            title_prefix = f"{dataset_name} ({model_name}, {resolved_label_key}, {rep})"
+            title_prefix = f"{dataset_name} ({model_name}, {label_key}, {rep})"
             _render_rep_plots(
                 plots_dir=plots_dir,
                 rep_results=rep_results,
@@ -1037,6 +1050,7 @@ def replot_from_run(run_dir: Path) -> Path:
                 rare_class_indices=rare_class_indices,
                 num_layers=num_layers,
                 title_prefix=title_prefix,
+                include_trained_probes=("reused_trained_probes_from" not in summary),
             )
 
     print(f"Replot complete in '{plots_dir}'.")
@@ -1326,6 +1340,7 @@ def evaluate_downstream(
                 rare_class_indices=rare_class_indices,
                 num_layers=num_layers,
                 title_prefix=title_prefix,
+                include_trained_probes=True,
             )
 
             summary_reps[rep] = {

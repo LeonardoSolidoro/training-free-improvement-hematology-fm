@@ -105,6 +105,16 @@ python src/lodo_layer_selection.py \
 
 ---
 
+## 9. Anisotropy Post-Processing Ablation
+
+Evaluate individual training-free anisotropy remedies (`raw`, `centering`, `abtt`, `standardization`, `soft_whitening`) across all downstream probes, saving full per-variant folders (`metrics.npz`, `summary.json`, `plots/`) plus `ablation_report.txt`, `ablation_summary.json`, and `comparison_plots/` under `/p/project1/hai_1421/<user>/results/runs/<dataset_name>_<model_name>_anisotropy_ablation/`:
+
+```bash
+sbatch jobs/ablate_anisotropy_downstream.sbatch /p/project1/hai_1421/shared/group4/data/features/acevedo/dinobloom_l
+```
+
+---
+
 ## Project Structure
 
 ```text
@@ -114,6 +124,7 @@ python src/lodo_layer_selection.py \
 │   └── segmentation_WBC/
 ├── notebooks/
 ├── jobs/
+│   ├── ablate_anisotropy_downstream.sbatch
 │   ├── analyze_layerwise.sbatch
 │   ├── eval_downstream.sbatch
 │   ├── extract_layerwise.sbatch
@@ -124,6 +135,7 @@ python src/lodo_layer_selection.py \
 │   ├── preprocess_dataset.py
 │   └── setup_external.sh
 ├── src/
+│   ├── ablate_anisotropy_downstream.py
 │   ├── analyze_layerwise.py
 │   ├── correlate_metrics_downstream.py
 │   ├── eval_downstream.py
