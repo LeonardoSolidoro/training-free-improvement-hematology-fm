@@ -616,18 +616,18 @@ def _draw_candle_series(
     ax: plt.Axes,
     layers: np.ndarray,
     quantiles: np.ndarray,
+    mins: np.ndarray,
+    maxs: np.ndarray,
     means: np.ndarray,
     color: str,
 ) -> None:
-    """Draw candle plots (5th-95th wick, 25th-75th IQR body, median bar, mean dot) per layer."""
+    """Draw candle plots (min-max wick, 25th-75th IQR body, median bar, mean dot) per layer."""
     # quantiles columns: 0->1%, 1->5%, 2->25%, 3->50%, 4->75%, 5->95%, 6->99%
-    q05 = quantiles[:, 1]
     q25 = quantiles[:, 2]
     q50 = quantiles[:, 3]
     q75 = quantiles[:, 4]
-    q95 = quantiles[:, 5]
 
-    ax.vlines(layers, q05, q95, colors=color, linewidth=1.3, alpha=0.85, label="5th–95th pct")
+    ax.vlines(layers, mins, maxs, colors=color, linewidth=1.3, alpha=0.85, label="Min–Max")
     heights = np.maximum(q75 - q25, 1e-8)
     ax.bar(
         layers,
@@ -660,13 +660,29 @@ def _plot_token_norms_candle(
         color = REP_COLORS[rep]
 
         ax_cls = axes[row_idx, 0]
-        _draw_candle_series(ax_cls, layers, stats["cls_quantiles"], stats["cls_mean"], color)
+        _draw_candle_series(
+            ax_cls,
+            layers,
+            stats["cls_quantiles"],
+            stats["cls_min"],
+            stats["cls_max"],
+            stats["cls_mean"],
+            color,
+        )
         ax_cls.set_title(f"{REP_LABELS[rep]} — CLS Token Norms")
         ax_cls.set_ylabel("L2 Norm (raw)")
         ax_cls.grid(alpha=0.25)
 
         ax_patch = axes[row_idx, 1]
-        _draw_candle_series(ax_patch, layers, stats["patch_quantiles"], stats["patch_mean"], color)
+        _draw_candle_series(
+            ax_patch,
+            layers,
+            stats["patch_quantiles"],
+            stats["patch_min"],
+            stats["patch_max"],
+            stats["patch_mean"],
+            color,
+        )
         ax_patch.set_title(f"{REP_LABELS[rep]} — Patch Token Norms (all patches)")
         ax_patch.set_ylabel("L2 Norm (raw)")
         ax_patch.grid(alpha=0.25)
@@ -1088,6 +1104,232 @@ def _plot_attention_entropy(
     plt.close(fig)
 
 
+def _render_all_plots(
+    plots_dir: Path,
+    norm_results: dict[str, dict[str, np.ndarray]],
+    geom_results: dict[str, dict[str, dict[str, np.ndarray]]],
+    cka_results: dict[str, dict[str, dict[str, np.ndarray]]],
+    knn_results_by_k: dict[int, dict[str, dict[str, dict[str, np.ndarray]]]],
+    cls_patch_cka_results: dict[str, np.ndarray],
+    cos_results: dict[str, dict[str, np.ndarray]],
+    attn_stats: dict[str, np.ndarray],
+    reps: list[str],
+    toks: list[str],
+    ks: list[int],
+    metric_norm: str,
+    num_layers: int,
+    num_heads: int,
+    num_patches: int,
+    title_prefix: str,
+) -> None:
+    """Render all analysis figures into plots_dir."""
+    plots_dir.mkdir(parents=True, exist_ok=True)
+    _plot_token_norms_candle(
+        plots_dir / "01_token_norms_candle.png",
+        norm_results,
+        reps,
+        num_layers,
+        title_prefix,
+    )
+    _plot_spectral_entropy_and_erank(
+        plots_dir / "02_spectral_entropy_effective_rank.png",
+        geom_results,
+        reps,
+        toks,
+        num_layers,
+        title_prefix,
+    )
+    _plot_covariance_spectrum_and_powerlaw(
+        plots_dir / "03_covariance_spectrum_powerlaw.png",
+        geom_results,
+        reps,
+        toks,
+        num_layers,
+        title_prefix,
+    )
+    _plot_geometry_pr_id_anisotropy(
+        plots_dir / "04_geometry_pr_id_anisotropy.png",
+        geom_results,
+        reps,
+        toks,
+        num_layers,
+        title_prefix,
+    )
+    _plot_similarity_grid(
+        plots_dir / "05_linear_cka.png",
+        cka_results,
+        reps,
+        toks,
+        num_layers,
+        metric_title="Linear CKA Structural Similarity",
+        ylabel="Linear CKA",
+        title_prefix=title_prefix,
+    )
+    for k in ks:
+        _plot_similarity_grid(
+            plots_dir / f"06_mutual_knn_overlap_k{k}.png",
+            knn_results_by_k[k],
+            reps,
+            toks,
+            num_layers,
+            metric_title=f"Mutual {k}-NN Overlap ({metric_norm} norm)",
+            ylabel=f"Mutual {k}-NN Overlap",
+            title_prefix=title_prefix,
+        )
+    _plot_cls_to_mean_patch_cka(
+        plots_dir / "07_cls_to_mean_patch_cka.png",
+        cls_patch_cka_results,
+        reps,
+        num_layers,
+        title_prefix,
+    )
+    _plot_cls_patch_cosine_curves(
+        plots_dir / "08a_cls_patch_cosine_curves.png",
+        cos_results,
+        reps,
+        num_layers,
+        title_prefix,
+    )
+    for rep in reps:
+        _plot_spatial_layer_grid(
+            plots_dir / f"08b_cls_patch_cosine_heatmaps_{rep}.png",
+            cos_results[rep]["spatial_mean"],
+            title=f"{title_prefix}: {REP_LABELS[rep]} — Mean CLS-vs-Patch Cosine Similarity",
+            cmap="coolwarm",
+            cbar_label="Cosine Similarity",
+        )
+    _plot_spatial_layer_grid(
+        plots_dir / "09a_cls_patch_attention_per_layer.png",
+        attn_stats["attn_mean_per_layer"],
+        title=f"{title_prefix}: CLS→Patch Attention per Layer (mean over samples & heads)",
+        cmap="inferno",
+        cbar_label="Attention Probability",
+        vmin=0.0,
+    )
+    _plot_attention_layer_head_grid(
+        plots_dir / "09b_cls_patch_attention_per_layer_head.png",
+        attn_stats["attn_mean_per_layer_head"],
+        title=f"{title_prefix}: CLS→Patch Attention per Layer × Head (mean over samples)",
+    )
+    _plot_attention_entropy(
+        plots_dir / "10_attention_entropy.png",
+        attn_stats,
+        num_layers,
+        num_heads,
+        num_patches,
+        title_prefix,
+    )
+
+
+def replot_from_run(run_dir: Path) -> Path:
+    """Regenerate all plots from saved metrics.npz and summary.json without recomputing metrics."""
+    summary_path = run_dir / "summary.json"
+    metrics_path = run_dir / "metrics.npz"
+    if not summary_path.is_file():
+        raise FileNotFoundError(f"Missing summary.json in '{run_dir}'.")
+    if not metrics_path.is_file():
+        raise FileNotFoundError(f"Missing metrics.npz in '{run_dir}'.")
+
+    with summary_path.open("r", encoding="utf-8") as f:
+        summary = json.load(f)
+
+    dataset_name = str(summary["dataset_name"])
+    model_name = str(summary["model_name"])
+    num_layers = int(summary["num_layers"])
+    num_heads = int(summary["num_heads"])
+    num_patches = int(summary["num_patches"])
+    reps = [str(r) for r in summary["representations"]]
+    toks = [str(t) for t in summary["token_types"]]
+    metric_norm = str(summary["metric_norm"])
+    ks = [int(k) for k in summary["knn_ks"]]
+
+    norm_keys = (
+        "cls_quantiles",
+        "cls_mean",
+        "cls_std",
+        "cls_min",
+        "cls_max",
+        "patch_quantiles",
+        "patch_mean",
+        "patch_std",
+        "patch_min",
+        "patch_max",
+    )
+    cos_keys = ("mean", "std", "quantiles", "spatial_mean")
+    geom_keys = (
+        "eigvals",
+        "spectral_entropy",
+        "spectral_entropy_norm",
+        "effective_rank",
+        "participation_ratio",
+        "powerlaw_alpha",
+        "powerlaw_r2",
+        "intrinsic_dim",
+        "anisotropy",
+    )
+    sim_keys = ("matrix", "adjacent", "to_final")
+    attn_keys = (
+        "attn_mean_per_layer",
+        "attn_mean_per_layer_head",
+        "entropy_mean_l",
+        "entropy_std_l",
+        "entropy_norm_mean_l",
+        "entropy_mean_lh",
+        "entropy_std_lh",
+    )
+
+    norm_results: dict[str, dict[str, np.ndarray]] = {}
+    geom_results: dict[str, dict[str, dict[str, np.ndarray]]] = {}
+    cka_results: dict[str, dict[str, dict[str, np.ndarray]]] = {}
+    knn_results_by_k: dict[int, dict[str, dict[str, dict[str, np.ndarray]]]] = {k: {} for k in ks}
+    cls_patch_cka_results: dict[str, np.ndarray] = {}
+    cos_results: dict[str, dict[str, np.ndarray]] = {}
+
+    with np.load(metrics_path, allow_pickle=False) as m:
+        for rep in reps:
+            norm_results[rep] = {k_name: np.asarray(m[f"{rep}_norm_{k_name}"]) for k_name in norm_keys}
+            cos_results[rep] = {k_name: np.asarray(m[f"{rep}_cls_patch_cos_{k_name}"]) for k_name in cos_keys}
+            cls_patch_cka_results[rep] = np.asarray(m[f"{rep}_cls_to_mean_patch_cka"])
+            geom_results[rep] = {}
+            cka_results[rep] = {}
+            for k in ks:
+                knn_results_by_k[k][rep] = {}
+
+            for tok in toks:
+                geom_results[rep][tok] = {k_name: np.asarray(m[f"{rep}_{tok}_{k_name}"]) for k_name in geom_keys}
+                cka_results[rep][tok] = {k_name: np.asarray(m[f"{rep}_{tok}_cka_{k_name}"]) for k_name in sim_keys}
+                for k in ks:
+                    knn_results_by_k[k][rep][tok] = {
+                        k_name: np.asarray(m[f"{rep}_{tok}_knn{k}_{k_name}"]) for k_name in sim_keys
+                    }
+
+        attn_stats = {k_name: np.asarray(m[f"attn_{k_name}"]) for k_name in attn_keys}
+
+    plots_dir = run_dir / "plots"
+    title_prefix = f"{dataset_name} ({model_name})"
+    print(f"Replotting '{run_dir}' -> '{plots_dir}'...")
+    _render_all_plots(
+        plots_dir=plots_dir,
+        norm_results=norm_results,
+        geom_results=geom_results,
+        cka_results=cka_results,
+        knn_results_by_k=knn_results_by_k,
+        cls_patch_cka_results=cls_patch_cka_results,
+        cos_results=cos_results,
+        attn_stats=attn_stats,
+        reps=reps,
+        toks=toks,
+        ks=ks,
+        metric_norm=metric_norm,
+        num_layers=num_layers,
+        num_heads=num_heads,
+        num_patches=num_patches,
+        title_prefix=title_prefix,
+    )
+    print(f"Replot complete in '{plots_dir}'.")
+    return plots_dir
+
+
 # ---------------------------------------------------------------------------
 # Main Orchestrator
 # ---------------------------------------------------------------------------
@@ -1302,100 +1544,23 @@ def analyze_features(
         # 3. Generate Plots
         title_prefix = f"{dataset_name} ({model_name})"
         print("  [plots] Rendering figures...")
-        _plot_token_norms_candle(
-            plots_dir / "01_token_norms_candle.png",
-            norm_results,
-            reps,
-            num_layers,
-            title_prefix,
-        )
-        _plot_spectral_entropy_and_erank(
-            plots_dir / "02_spectral_entropy_effective_rank.png",
-            geom_results,
-            reps,
-            toks,
-            num_layers,
-            title_prefix,
-        )
-        _plot_covariance_spectrum_and_powerlaw(
-            plots_dir / "03_covariance_spectrum_powerlaw.png",
-            geom_results,
-            reps,
-            toks,
-            num_layers,
-            title_prefix,
-        )
-        _plot_geometry_pr_id_anisotropy(
-            plots_dir / "04_geometry_pr_id_anisotropy.png",
-            geom_results,
-            reps,
-            toks,
-            num_layers,
-            title_prefix,
-        )
-        _plot_similarity_grid(
-            plots_dir / "05_linear_cka.png",
-            cka_results,
-            reps,
-            toks,
-            num_layers,
-            metric_title="Linear CKA Structural Similarity",
-            ylabel="Linear CKA",
+        _render_all_plots(
+            plots_dir=plots_dir,
+            norm_results=norm_results,
+            geom_results=geom_results,
+            cka_results=cka_results,
+            knn_results_by_k=knn_results_by_k,
+            cls_patch_cka_results=cls_patch_cka_results,
+            cos_results=cos_results,
+            attn_stats=attn_stats,
+            reps=reps,
+            toks=toks,
+            ks=ks,
+            metric_norm=metric_norm,
+            num_layers=num_layers,
+            num_heads=num_heads,
+            num_patches=num_patches,
             title_prefix=title_prefix,
-        )
-        for k in ks:
-            _plot_similarity_grid(
-                plots_dir / f"06_mutual_knn_overlap_k{k}.png",
-                knn_results_by_k[k],
-                reps,
-                toks,
-                num_layers,
-                metric_title=f"Mutual {k}-NN Overlap ({metric_norm} norm)",
-                ylabel=f"Mutual {k}-NN Overlap",
-                title_prefix=title_prefix,
-            )
-        _plot_cls_to_mean_patch_cka(
-            plots_dir / "07_cls_to_mean_patch_cka.png",
-            cls_patch_cka_results,
-            reps,
-            num_layers,
-            title_prefix,
-        )
-        _plot_cls_patch_cosine_curves(
-            plots_dir / "08a_cls_patch_cosine_curves.png",
-            cos_results,
-            reps,
-            num_layers,
-            title_prefix,
-        )
-        for rep in reps:
-            _plot_spatial_layer_grid(
-                plots_dir / f"08b_cls_patch_cosine_heatmaps_{rep}.png",
-                cos_results[rep]["spatial_mean"],
-                title=f"{title_prefix}: {REP_LABELS[rep]} — Mean CLS-vs-Patch Cosine Similarity",
-                cmap="coolwarm",
-                cbar_label="Cosine Similarity",
-            )
-        _plot_spatial_layer_grid(
-            plots_dir / "09a_cls_patch_attention_per_layer.png",
-            attn_stats["attn_mean_per_layer"],
-            title=f"{title_prefix}: CLS→Patch Attention per Layer (mean over samples & heads)",
-            cmap="inferno",
-            cbar_label="Attention Probability",
-            vmin=0.0,
-        )
-        _plot_attention_layer_head_grid(
-            plots_dir / "09b_cls_patch_attention_per_layer_head.png",
-            attn_stats["attn_mean_per_layer_head"],
-            title=f"{title_prefix}: CLS→Patch Attention per Layer × Head (mean over samples)",
-        )
-        _plot_attention_entropy(
-            plots_dir / "10_attention_entropy.png",
-            attn_stats,
-            num_layers,
-            num_heads,
-            num_patches,
-            title_prefix,
         )
 
         # 4. Save metrics.npz and summary.json atomically
@@ -1472,11 +1637,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "and render plots."
         )
     )
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group(required=True)
+    mode_group.add_argument(
         "--features-dir",
         type=Path,
-        required=True,
+        default=None,
         help="Path to one extracted feature directory containing manifest.json and .npy files.",
+    )
+    mode_group.add_argument(
+        "--replot-dir",
+        type=Path,
+        default=None,
+        help="Path to an existing analysis run directory containing metrics.npz and summary.json to replot.",
     )
     parser.add_argument(
         "--output-dir",
@@ -1565,6 +1737,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main() -> None:
     """CLI entry point."""
     args = parse_args()
+    if args.replot_dir is not None:
+        replot_from_run(args.replot_dir)
+        return
     analyze_features(
         features_dir=args.features_dir,
         output_dir=args.output_dir,
