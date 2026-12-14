@@ -19,7 +19,7 @@ Usage: sbatch $(basename "$0") <features_dir> [extra args...]
 Arguments:
   features_dir   Extracted feature folder containing manifest.json and .npy files
   extra args     Optional flags forwarded to src/eval_downstream.py
-                 (e.g. --label-key labels_fine, --representations block attn ffn, --overwrite)
+                 (e.g. --label-key labels, --representations block attn ffn, --overwrite)
 EOF
 }
 

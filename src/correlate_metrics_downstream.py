@@ -324,7 +324,12 @@ def correlate_runs(
     fewshot_shots = [int(s) for s in downstream_summary["fewshot_config"]["shots"]]
     label_key = str(downstream_summary["label_key"])
 
-    default_suffix = "correlation" if label_key == "labels" else f"correlation_{label_key}"
+    ds_prefix = f"{dataset_name}_{model_name}_downstream"
+    if downstream_dir.name.startswith(f"{ds_prefix}_"):
+        extra_suffix = downstream_dir.name[len(ds_prefix) + 1 :]
+        default_suffix = f"correlation_{extra_suffix}"
+    else:
+        default_suffix = "correlation"
     resolved_run_name = run_name if run_name is not None else f"{dataset_name}_{model_name}_{default_suffix}"
     run_dir = output_dir / resolved_run_name
     plots_dir = run_dir / "plots"

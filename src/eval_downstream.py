@@ -27,7 +27,7 @@ from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 DEFAULT_OUTPUT_ROOT = Path("/p/project1/hai_1421/solidoro1/results/runs")
 REPRESENTATION_NAMES: tuple[str, str, str] = ("attn", "ffn", "block")
 IMAGE_REP_NAMES: tuple[str, str, str] = ("cls", "patch_mean", "cls_patch_concat")
-LABEL_KEYS: tuple[str, str] = ("labels", "labels_fine")
+LABEL_KEYS: tuple[str, str, str] = ("auto", "labels_fine", "labels")
 
 DEFAULT_KNN_KS: tuple[int, int] = (1, 20)
 DEFAULT_KNN_TEMPERATURE: float = 0.07
@@ -108,21 +108,24 @@ def load_labels_and_groups(
     meta_path: Path,
     label_key: str,
     expected_num_samples: int,
-) -> tuple[np.ndarray, list[str], np.ndarray | None, str | None]:
-    """Load integer labels, class names, and optional group IDs (patient_ids or dup_group_id) from meta.npz."""
+) -> tuple[np.ndarray, list[str], np.ndarray | None, str | None, str, str]:
+    """Load integer labels, class names, optional group IDs, resolved label key, and dataset default key."""
     if label_key not in LABEL_KEYS:
         raise ValueError(f"Unsupported label_key '{label_key}'. Expected one of {LABEL_KEYS}.")
     if not meta_path.is_file():
         raise FileNotFoundError(f"Metadata file '{meta_path}' does not exist.")
 
-    class_key = "class_names" if label_key == "labels" else "class_names_fine"
     with np.load(meta_path, allow_pickle=False) as meta:
-        if label_key not in meta.files:
-            raise KeyError(f"Label key '{label_key}' not found in '{meta_path}'. Available: {meta.files}.")
+        default_label_key = "labels_fine" if "labels_fine" in meta.files else "labels"
+        resolved_label_key = default_label_key if label_key == "auto" else label_key
+        class_key = "class_names" if resolved_label_key == "labels" else "class_names_fine"
+
+        if resolved_label_key not in meta.files:
+            raise KeyError(f"Label key '{resolved_label_key}' not found in '{meta_path}'. Available: {meta.files}.")
         if class_key not in meta.files:
             raise KeyError(f"Class name key '{class_key}' not found in '{meta_path}'.")
 
-        labels = np.asarray(meta[label_key], dtype=np.int64)
+        labels = np.asarray(meta[resolved_label_key], dtype=np.int64)
         class_names = [str(name) for name in meta[class_key].tolist()]
 
         if len(labels) != expected_num_samples:
@@ -140,7 +143,7 @@ def load_labels_and_groups(
             groups = None
             group_key = None
 
-    return labels, class_names, groups, group_key
+    return labels, class_names, groups, group_key, resolved_label_key, default_label_key
 
 
 def make_leak_free_splits(
@@ -833,6 +836,213 @@ def _plot_fewshot_probing(
     plt.close(fig)
 
 
+def _plot_best_layer_table(
+    out_path: Path,
+    results: dict[str, dict[str, Any]],
+    knn_ks: list[int],
+    retrieval_ks: list[int],
+    shots: list[int],
+    num_layers: int,
+    title_prefix: str,
+) -> None:
+    """Plot per-representation Score x Task summary tables showing best layer and best score."""
+    cls_scores: tuple[tuple[str, str], ...] = (
+        ("accuracy", "Accuracy"),
+        ("weighted_f1", "Weighted F1"),
+        ("tail_f1", "Tail-Class F1"),
+    )
+    cls_tasks: list[tuple[str, str]] = (
+        [(f"{k}-NN", f"knn_{k}") for k in knn_ks]
+        + [("Linear Probe", "linear"), ("MLP", "mlp")]
+        + [(f"{s}-Shot", f"fewshot_{s}") for s in shots]
+    )
+    ret_scores: tuple[tuple[str, str], ...] = (
+        ("ret_p", "Precision@k"),
+        ("ret_r", "Recall@k"),
+    )
+    ret_cols = [f"k={k}" for k in retrieval_ks]
+
+    n_cls_cols = len(cls_tasks)
+    n_ret_cols = len(retrieval_ks)
+    fig = plt.figure(figsize=(max(13.5, 1.35 * (n_cls_cols + n_ret_cols)), 3.3 * len(IMAGE_REP_NAMES)))
+    gs = fig.add_gridspec(len(IMAGE_REP_NAMES), 2, width_ratios=[n_cls_cols, n_ret_cols])
+    cmap = plt.get_cmap("YlGnBu")
+
+    for r_idx, img_rep in enumerate(IMAGE_REP_NAMES):
+        rep_res = results[img_rep]
+
+        # Left panel: Classification Score x Task
+        cls_layers = np.empty((len(cls_scores), n_cls_cols), dtype=np.int64)
+        cls_best_vals = np.empty((len(cls_scores), n_cls_cols), dtype=np.float64)
+        for s_idx, (s_key, _) in enumerate(cls_scores):
+            for t_idx, (_, t_prefix) in enumerate(cls_tasks):
+                arr_key = f"{t_prefix}_{s_key}_mean" if t_prefix.startswith("fewshot_") else f"{t_prefix}_{s_key}"
+                arr = np.asarray(rep_res[arr_key], dtype=np.float64)
+                best_idx = int(np.argmax(arr))
+                cls_layers[s_idx, t_idx] = best_idx + 1
+                cls_best_vals[s_idx, t_idx] = float(arr[best_idx])
+
+        ax_cls = fig.add_subplot(gs[r_idx, 0])
+        ax_cls.imshow(cls_layers, cmap=cmap, vmin=1, vmax=num_layers, aspect="auto")
+        ax_cls.set_title(f"{IMAGE_REP_LABELS[img_rep]} — Classification (Score × Task)", fontsize=10.5)
+        ax_cls.set_xticks(np.arange(n_cls_cols))
+        ax_cls.set_xticklabels([lbl for lbl, _ in cls_tasks], fontsize=9)
+        ax_cls.set_yticks(np.arange(len(cls_scores)))
+        ax_cls.set_yticklabels([lbl for _, lbl in cls_scores], fontsize=9)
+        ax_cls.set_xticks(np.arange(-0.5, n_cls_cols, 1.0), minor=True)
+        ax_cls.set_yticks(np.arange(-0.5, len(cls_scores), 1.0), minor=True)
+        ax_cls.grid(which="minor", color="#ffffff", linewidth=1.0)
+        ax_cls.tick_params(which="minor", bottom=False, left=False)
+        for s_idx in range(len(cls_scores)):
+            for t_idx in range(n_cls_cols):
+                b_l = int(cls_layers[s_idx, t_idx])
+                b_s = float(cls_best_vals[s_idx, t_idx])
+                txt_color = "white" if b_l >= 0.65 * num_layers else "#111111"
+                ax_cls.text(t_idx, s_idx, f"L{b_l}\n({b_s:.3f})", ha="center", va="center", color=txt_color, fontsize=8.5)
+
+        # Right panel: k-NN Retrieval Score x k
+        ret_layers = np.empty((len(ret_scores), n_ret_cols), dtype=np.int64)
+        ret_best_vals = np.empty((len(ret_scores), n_ret_cols), dtype=np.float64)
+        for s_idx, (s_prefix, _) in enumerate(ret_scores):
+            for k_idx, k_val in enumerate(retrieval_ks):
+                arr = np.asarray(rep_res[f"{s_prefix}_{k_val}"], dtype=np.float64)
+                best_idx = int(np.argmax(arr))
+                ret_layers[s_idx, k_idx] = best_idx + 1
+                ret_best_vals[s_idx, k_idx] = float(arr[best_idx])
+
+        ax_ret = fig.add_subplot(gs[r_idx, 1])
+        im_ret = ax_ret.imshow(ret_layers, cmap=cmap, vmin=1, vmax=num_layers, aspect="auto")
+        ax_ret.set_title(f"{IMAGE_REP_LABELS[img_rep]} — k-NN Retrieval (Score × k)", fontsize=10.5)
+        ax_ret.set_xticks(np.arange(n_ret_cols))
+        ax_ret.set_xticklabels(ret_cols, fontsize=9)
+        ax_ret.set_yticks(np.arange(len(ret_scores)))
+        ax_ret.set_yticklabels([lbl for _, lbl in ret_scores], fontsize=9)
+        ax_ret.set_xticks(np.arange(-0.5, n_ret_cols, 1.0), minor=True)
+        ax_ret.set_yticks(np.arange(-0.5, len(ret_scores), 1.0), minor=True)
+        ax_ret.grid(which="minor", color="#ffffff", linewidth=1.0)
+        ax_ret.tick_params(which="minor", bottom=False, left=False)
+        for s_idx in range(len(ret_scores)):
+            for k_idx in range(n_ret_cols):
+                b_l = int(ret_layers[s_idx, k_idx])
+                b_s = float(ret_best_vals[s_idx, k_idx])
+                txt_color = "white" if b_l >= 0.65 * num_layers else "#111111"
+                ax_ret.text(k_idx, s_idx, f"L{b_l}\n({b_s:.3f})", ha="center", va="center", color=txt_color, fontsize=8.5)
+
+        fig.colorbar(im_ret, ax=ax_ret, fraction=0.05, pad=0.04, label=f"Best Layer (1..{num_layers})")
+
+    fig.suptitle(f"{title_prefix}: Best Layer per Score × Task (Layer & Score)", fontsize=13, y=0.995)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+def _render_rep_plots(
+    plots_dir: Path,
+    rep_results: dict[str, dict[str, Any]],
+    prefix: str,
+    ks: list[int],
+    ret_ks: list[int],
+    shots: list[int],
+    fewshot_seeds: int,
+    class_names: list[str],
+    rare_class_indices: np.ndarray,
+    num_layers: int,
+    title_prefix: str,
+) -> None:
+    """Render all 7 downstream plots for a single hook representation."""
+    plots_dir.mkdir(parents=True, exist_ok=True)
+    _plot_knn_classification(plots_dir / f"{prefix}01_knn_classification_per_layer.png", rep_results, ks, num_layers, title_prefix)
+    _plot_knn_retrieval(plots_dir / f"{prefix}02_knn_retrieval_per_layer.png", rep_results, ret_ks, num_layers, title_prefix)
+    _plot_linear_and_mlp(plots_dir / f"{prefix}03_linear_probe_and_mlp_per_layer.png", rep_results, num_layers, title_prefix)
+    _plot_all_probes_comparison(plots_dir / f"{prefix}04_all_probes_comparison.png", rep_results, ks, num_layers, title_prefix)
+    _plot_rare_class_performance(
+        plots_dir / f"{prefix}05_rare_class_performance.png",
+        rep_results,
+        ks,
+        class_names,
+        rare_class_indices,
+        num_layers,
+        title_prefix,
+    )
+    _plot_fewshot_probing(
+        plots_dir / f"{prefix}06_fewshot_probing_per_layer.png",
+        rep_results,
+        shots,
+        fewshot_seeds,
+        num_layers,
+        title_prefix,
+    )
+    _plot_best_layer_table(
+        plots_dir / f"{prefix}07_best_layer_summary_table.png",
+        rep_results,
+        ks,
+        ret_ks,
+        shots,
+        num_layers,
+        title_prefix,
+    )
+
+
+def replot_from_run(run_dir: Path) -> Path:
+    """Regenerate all downstream plots (01-07) from saved metrics.npz and summary.json."""
+    summary_path = run_dir / "summary.json"
+    metrics_path = run_dir / "metrics.npz"
+    if not summary_path.is_file():
+        raise FileNotFoundError(f"Missing summary.json in '{run_dir}'.")
+    if not metrics_path.is_file():
+        raise FileNotFoundError(f"Missing metrics.npz in '{run_dir}'.")
+
+    with summary_path.open("r", encoding="utf-8") as f:
+        summary = json.load(f)
+
+    dataset_name = str(summary["dataset_name"])
+    model_name = str(summary["model_name"])
+    label_key = str(summary["label_key"])
+    class_names = [str(c) for c in summary["class_names"]]
+    rare_class_indices = np.asarray(summary["rare_class_indices"], dtype=np.int64)
+    reps = [str(r) for r in summary["representations"]]
+    ks = [int(k) for k in summary["knn_ks"]]
+    ret_ks = [int(k) for k in summary["retrieval_ks"]]
+    fewshot_cfg = summary["fewshot_config"]
+    shots = [int(s) for s in fewshot_cfg["shots"]]
+    fewshot_seeds = int(fewshot_cfg["num_seeds"])
+
+    plots_dir = run_dir / "plots"
+    print(f"Replotting downstream run '{run_dir}' -> '{plots_dir}'...")
+    with np.load(metrics_path, allow_pickle=False) as m:
+        for rep in reps:
+            rep_results: dict[str, dict[str, Any]] = {}
+            for img_rep in IMAGE_REP_NAMES:
+                key_prefix = f"{rep}_{img_rep}_"
+                rep_results[img_rep] = {
+                    k_name[len(key_prefix):]: np.asarray(m[k_name])
+                    for k_name in m.files
+                    if k_name.startswith(key_prefix)
+                }
+                if not rep_results[img_rep]:
+                    raise KeyError(f"No metrics found with prefix '{key_prefix}' in '{metrics_path}'.")
+
+            num_layers = int(rep_results[IMAGE_REP_NAMES[0]]["linear_accuracy"].shape[0])
+            prefix = "" if len(reps) == 1 else f"{rep}_"
+            title_prefix = f"{dataset_name} ({model_name}, {resolved_label_key}, {rep})"
+            _render_rep_plots(
+                plots_dir=plots_dir,
+                rep_results=rep_results,
+                prefix=prefix,
+                ks=ks,
+                ret_ks=ret_ks,
+                shots=shots,
+                fewshot_seeds=fewshot_seeds,
+                class_names=class_names,
+                rare_class_indices=rare_class_indices,
+                num_layers=num_layers,
+                title_prefix=title_prefix,
+            )
+
+    print(f"Replot complete in '{plots_dir}'.")
+    return plots_dir
+
+
 # ---------------------------------------------------------------------------
 # Main Orchestrator
 # ---------------------------------------------------------------------------
@@ -841,7 +1051,7 @@ def _plot_fewshot_probing(
 def evaluate_downstream(
     features_dir: Path,
     meta_path: Path | None = None,
-    label_key: str = "labels",
+    label_key: str = "auto",
     output_dir: Path = DEFAULT_OUTPUT_ROOT,
     run_name: str | None = None,
     representations: list[str] | None = None,
@@ -890,7 +1100,7 @@ def evaluate_downstream(
     embed_dim = int(manifest["embed_dim"])
 
     resolved_meta_path = meta_path if meta_path is not None else Path(manifest["dataset_dir"]) / "meta.npz"
-    labels, class_names, groups, group_key = load_labels_and_groups(
+    labels, class_names, groups, group_key, resolved_label_key, default_label_key = load_labels_and_groups(
         meta_path=resolved_meta_path,
         label_key=label_key,
         expected_num_samples=num_samples,
@@ -919,7 +1129,9 @@ def evaluate_downstream(
 
     rare_class_indices = select_rare_classes(y_train_full, num_classes=num_classes, rare_fraction=rare_class_fraction)
 
-    default_run_suffix = "downstream" if label_key == "labels" else f"downstream_{label_key}"
+    default_run_suffix = (
+        "downstream" if resolved_label_key == default_label_key else f"downstream_{resolved_label_key}"
+    )
     resolved_run_name = run_name if run_name is not None else f"{dataset_name}_{model_name}_{default_run_suffix}"
     run_dir = output_dir / resolved_run_name
     plots_dir = run_dir / "plots"
@@ -939,7 +1151,7 @@ def evaluate_downstream(
 
     print(
         f"Evaluating downstream tasks on '{dataset_name}' / '{model_name}' "
-        f"(N={num_samples}, L={num_layers}, D={embed_dim}, C={num_classes}, label_key={label_key}, "
+        f"(N={num_samples}, L={num_layers}, D={embed_dim}, C={num_classes}, label_key={resolved_label_key}, "
         f"group_key={group_key}, rare={len(rare_class_indices)} classes) -> '{run_dir}' [device={device}]"
     )
 
@@ -1100,28 +1312,20 @@ def evaluate_downstream(
                 del patch_mm
 
             prefix = "" if len(reps) == 1 else f"{rep}_"
-            title_prefix = f"{dataset_name} ({model_name}, {label_key}, {rep})"
+            title_prefix = f"{dataset_name} ({model_name}, {resolved_label_key}, {rep})"
             print(f"  [rep={rep}] Rendering downstream plots...")
-            _plot_knn_classification(plots_dir / f"{prefix}01_knn_classification_per_layer.png", rep_results, ks, num_layers, title_prefix)
-            _plot_knn_retrieval(plots_dir / f"{prefix}02_knn_retrieval_per_layer.png", rep_results, ret_ks, num_layers, title_prefix)
-            _plot_linear_and_mlp(plots_dir / f"{prefix}03_linear_probe_and_mlp_per_layer.png", rep_results, num_layers, title_prefix)
-            _plot_all_probes_comparison(plots_dir / f"{prefix}04_all_probes_comparison.png", rep_results, ks, num_layers, title_prefix)
-            _plot_rare_class_performance(
-                plots_dir / f"{prefix}05_rare_class_performance.png",
-                rep_results,
-                ks,
-                class_names,
-                rare_class_indices,
-                num_layers,
-                title_prefix,
-            )
-            _plot_fewshot_probing(
-                plots_dir / f"{prefix}06_fewshot_probing_per_layer.png",
-                rep_results,
-                shots,
-                fewshot_seeds,
-                num_layers,
-                title_prefix,
+            _render_rep_plots(
+                plots_dir=plots_dir,
+                rep_results=rep_results,
+                prefix=prefix,
+                ks=ks,
+                ret_ks=ret_ks,
+                shots=shots,
+                fewshot_seeds=fewshot_seeds,
+                class_names=class_names,
+                rare_class_indices=rare_class_indices,
+                num_layers=num_layers,
+                title_prefix=title_prefix,
             )
 
             summary_reps[rep] = {
@@ -1161,7 +1365,7 @@ def evaluate_downstream(
             "output_dir": str(run_dir),
             "dataset_name": dataset_name,
             "model_name": model_name,
-            "label_key": label_key,
+            "label_key": resolved_label_key,
             "group_key": group_key,
             "num_samples": num_samples,
             "split_sizes": {
@@ -1225,7 +1429,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "performance across CLS, mean-patch, and concatenated image representations."
         )
     )
-    parser.add_argument("--features-dir", type=Path, required=True, help="Extracted feature directory.")
+    parser.add_argument("--features-dir", type=Path, default=None, help="Extracted feature directory.")
+    parser.add_argument(
+        "--replot-dir",
+        type=Path,
+        default=None,
+        help="Regenerate plots from an existing downstream run folder without recomputing.",
+    )
     parser.add_argument(
         "--meta-path",
         type=Path,
@@ -1236,8 +1446,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--label-key",
         type=str,
         choices=LABEL_KEYS,
-        default="labels",
-        help="Label array key in meta.npz (default: labels; use labels_fine for Acevedo 13-class).",
+        default="auto",
+        help="Label key in meta.npz (default: auto -> uses labels_fine if present, else labels; pass labels for Acevedo 8-class).",
     )
     parser.add_argument(
         "--output-dir",
@@ -1275,12 +1485,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--knn-batch-size", type=int, default=DEFAULT_KNN_BATCH_SIZE, help="Query batch size for k-NN cosine similarity.")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Global random seed (default: 42).")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing output files if present.")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.replot_dir is not None:
+        return args
+    if args.features_dir is None:
+        parser.error("--features-dir is required unless --replot-dir is provided.")
+    return args
 
 
 def main() -> None:
     """CLI entry point."""
     args = parse_args()
+    if args.replot_dir is not None:
+        replot_from_run(args.replot_dir)
+        return
     evaluate_downstream(
         features_dir=args.features_dir,
         meta_path=args.meta_path,

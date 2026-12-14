@@ -30,8 +30,9 @@ DEFAULT_KNN_KS: tuple[int, int] = (2, 20)
 DEFAULT_KNN_BATCH_SIZE: int = 1024
 DEFAULT_ID_SAMPLES: int = 10000
 DEFAULT_ATTN_CHUNK_SIZE: int = 1024
-DEFAULT_SPECTRUM_FIT_MIN_RANK: int = 10
-DEFAULT_SPECTRUM_FIT_MAX_RANK: int = 500
+DEFAULT_SPECTRUM_FIT_MIN_RANK: int = 1
+DEFAULT_SPECTRUM_FIT_MAX_RANK: int | None = None
+DEFAULT_SPECTRUM_REL_TOL: float = 1e-10
 DEFAULT_SEED: int = 42
 
 REP_COLORS: dict[str, str] = {
@@ -208,10 +209,67 @@ def compute_norm_quantiles(
         del patch_mm
 
 
+def fit_powerlaw_from_eigvals(
+    eigvals: np.ndarray,
+    num_samples: int,
+    fit_min_rank: int = DEFAULT_SPECTRUM_FIT_MIN_RANK,
+    fit_max_rank: int | None = DEFAULT_SPECTRUM_FIT_MAX_RANK,
+    rel_tol: float = DEFAULT_SPECTRUM_REL_TOL,
+) -> dict[str, Any]:
+    """Fit power-law decay exponent alpha and log-log R^2 from sorted covariance eigenvalues."""
+    if eigvals.ndim != 1 or eigvals.shape[0] < 2:
+        raise ValueError(f"Expected 1D eigenvalue array of length >= 2, got shape {eigvals.shape}.")
+    if num_samples < 2:
+        raise ValueError(f"num_samples must be >= 2, got {num_samples}.")
+    if fit_min_rank < 1:
+        raise ValueError(f"fit_min_rank must be >= 1, got {fit_min_rank}.")
+    if rel_tol <= 0.0:
+        raise ValueError(f"rel_tol must be > 0, got {rel_tol}.")
+    if eigvals[0] <= 0.0:
+        raise ValueError(f"Leading eigenvalue must be positive, got {eigvals[0]}.")
+
+    dim = int(eigvals.shape[0])
+    m = min(int(num_samples), dim)
+    max_rank = m if fit_max_rank is None else min(int(fit_max_rank), m)
+    if max_rank <= fit_min_rank:
+        raise ValueError(
+            f"Invalid fit rank interval [{fit_min_rank}, {max_rank}] for num_samples={num_samples}, dim={dim}."
+        )
+
+    ranks = np.arange(1, dim + 1, dtype=np.float64)
+    fit_mask = (
+        (ranks >= float(fit_min_rank))
+        & (ranks <= float(max_rank))
+        & (eigvals > eigvals[0] * float(rel_tol))
+    )
+    if int(np.count_nonzero(fit_mask)) < 2:
+        raise ValueError(
+            f"Fewer than 2 eigenvalues satisfy rank in [{fit_min_rank}, {max_rank}] "
+            f"and lambda_k > {rel_tol} * lambda_1."
+        )
+
+    log_r = np.log10(ranks[fit_mask])
+    log_l = np.log10(eigvals[fit_mask])
+    slope, intercept = np.polyfit(log_r, log_l, deg=1)
+    pred = slope * log_r + intercept
+    ss_res = float(np.sum((log_l - pred) ** 2))
+    ss_tot = float(np.sum((log_l - log_l.mean()) ** 2))
+    r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 0.0 else 1.0
+
+    return {
+        "powerlaw_alpha": float(-slope),
+        "powerlaw_intercept": float(intercept),
+        "powerlaw_r2": r2,
+        "fit_rank_min": int(ranks[fit_mask][0]),
+        "fit_rank_max": int(ranks[fit_mask][-1]),
+    }
+
+
 def compute_spectral_metrics(
     x: np.ndarray,
     fit_min_rank: int = DEFAULT_SPECTRUM_FIT_MIN_RANK,
-    fit_max_rank: int = DEFAULT_SPECTRUM_FIT_MAX_RANK,
+    fit_max_rank: int | None = DEFAULT_SPECTRUM_FIT_MAX_RANK,
+    rel_tol: float = DEFAULT_SPECTRUM_REL_TOL,
 ) -> dict[str, Any]:
     """Compute covariance eigenspectrum, Spectral Entropy, Roy-Vetterli Effective Rank, PR, and power-law decay."""
     # x shape: (N, D)
@@ -237,24 +295,13 @@ def compute_spectral_metrics(
     effective_rank = float(np.exp(spectral_entropy))
     participation_ratio = float((total ** 2) / np.sum(eigvals ** 2))
 
-    ranks = np.arange(1, dim + 1, dtype=np.float64)
-    fit_mask = (
-        (ranks >= float(fit_min_rank))
-        & (ranks <= float(min(fit_max_rank, dim)))
-        & (eigvals > eigvals[0] * 1e-4)
+    fit_res = fit_powerlaw_from_eigvals(
+        eigvals=eigvals,
+        num_samples=n_samples,
+        fit_min_rank=fit_min_rank,
+        fit_max_rank=fit_max_rank,
+        rel_tol=rel_tol,
     )
-    if int(np.count_nonzero(fit_mask)) < 3:
-        fit_mask = (ranks >= 1.0) & (ranks <= float(dim)) & (eigvals > eigvals[0] * 1e-6)
-    if int(np.count_nonzero(fit_mask)) < 2:
-        raise ValueError("Fewer than 2 positive eigenvalues available to fit power-law decay exponent.")
-
-    log_r = np.log10(ranks[fit_mask])
-    log_l = np.log10(eigvals[fit_mask])
-    slope, intercept = np.polyfit(log_r, log_l, deg=1)
-    pred = slope * log_r + intercept
-    ss_res = float(np.sum((log_l - pred) ** 2))
-    ss_tot = float(np.sum((log_l - log_l.mean()) ** 2))
-    r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 0.0 else 1.0
 
     return {
         "eigvals": eigvals,
@@ -262,11 +309,11 @@ def compute_spectral_metrics(
         "spectral_entropy_norm": spectral_entropy_norm,
         "effective_rank": effective_rank,
         "participation_ratio": participation_ratio,
-        "powerlaw_alpha": float(-slope),
-        "powerlaw_intercept": float(intercept),
-        "powerlaw_r2": r2,
-        "fit_rank_min": int(ranks[fit_mask][0]),
-        "fit_rank_max": int(ranks[fit_mask][-1]),
+        "powerlaw_alpha": fit_res["powerlaw_alpha"],
+        "powerlaw_intercept": fit_res["powerlaw_intercept"],
+        "powerlaw_r2": fit_res["powerlaw_r2"],
+        "fit_rank_min": fit_res["fit_rank_min"],
+        "fit_rank_max": fit_res["fit_rank_max"],
     }
 
 
@@ -760,27 +807,11 @@ def _plot_covariance_spectrum_and_powerlaw(
 ) -> None:
     layers = np.arange(1, num_layers + 1)
     n_rows = len(representations)
-    n_cols = len(token_types) + 1
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5.2 * n_cols, 3.8 * n_rows), squeeze=False)
-    cmap = plt.get_cmap("viridis")
+    fig, axes = plt.subplots(n_rows, 2, figsize=(12.5, 3.6 * n_rows), squeeze=False)
 
     for row_idx, rep in enumerate(representations):
-        for col_idx, tok in enumerate(token_types):
-            ax = axes[row_idx, col_idx]
-            eigvals_all = geom[rep][tok]["eigvals"]  # shape: (L, D)
-            ranks = np.arange(1, eigvals_all.shape[1] + 1)
-            for layer_idx in range(num_layers):
-                frac = layer_idx / max(1, num_layers - 1)
-                ev = np.maximum(eigvals_all[layer_idx], 1e-12)
-                lbl = f"L{layer_idx + 1}" if layer_idx in (0, num_layers // 2, num_layers - 1) else None
-                ax.loglog(ranks, ev, color=cmap(frac), alpha=0.8, linewidth=1.2, label=lbl)
-            ax.set_title(f"{REP_LABELS[rep]} — {TOKEN_LABELS[tok]} Spectrum")
-            ax.set_xlabel("Eigenvalue Rank k")
-            ax.set_ylabel("Eigenvalue λ_k")
-            ax.grid(alpha=0.25, which="both")
-            ax.legend(fontsize=7)
-
-        ax_alpha = axes[row_idx, -1]
+        ax_alpha = axes[row_idx, 0]
+        ax_r2 = axes[row_idx, 1]
         for tok in token_types:
             ls = "-" if tok == "cls" else "--"
             ax_alpha.plot(
@@ -789,16 +820,32 @@ def _plot_covariance_spectrum_and_powerlaw(
                 linestyle=ls,
                 marker="o",
                 markersize=3.5,
-                label=f"{TOKEN_LABELS[tok]} α",
+                label=f"{TOKEN_LABELS[tok]} α̂",
             )
-        ax_alpha.set_title(f"{REP_LABELS[rep]} — Power-Law Exponent α")
+            ax_r2.plot(
+                layers,
+                geom[rep][tok]["powerlaw_r2"],
+                linestyle=ls,
+                marker="s",
+                markersize=3.0,
+                label=f"{TOKEN_LABELS[tok]} R²",
+            )
+        ax_alpha.set_title(f"{REP_LABELS[rep]} — Power-Law Exponent α̂")
         ax_alpha.set_xlabel("Layer")
-        ax_alpha.set_ylabel("Decay Exponent α (λ_k ~ k^-α)")
+        ax_alpha.set_ylabel("Decay Exponent α̂ (λ_k ~ k^-α)")
         ax_alpha.set_xticks(layers if num_layers <= 16 else layers[::2])
         ax_alpha.grid(alpha=0.25)
         ax_alpha.legend(fontsize=8)
 
-    fig.suptitle(f"{title_prefix}: Covariance Eigenspectrum & Power-Law Decay", fontsize=13, y=0.995)
+        ax_r2.set_title(f"{REP_LABELS[rep]} — Log-Log Fit R²")
+        ax_r2.set_xlabel("Layer")
+        ax_r2.set_ylabel("Linear Regression R²")
+        ax_r2.set_ylim(0.0, 1.03)
+        ax_r2.set_xticks(layers if num_layers <= 16 else layers[::2])
+        ax_r2.grid(alpha=0.25)
+        ax_r2.legend(fontsize=8)
+
+    fig.suptitle(f"{title_prefix}: Covariance Power-Law Decay Exponent α̂ & Fit R²", fontsize=13, y=0.995)
     fig.tight_layout()
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
@@ -860,8 +907,8 @@ def _plot_similarity_grid(
     layers = np.arange(1, num_layers + 1)
     adj_layers = np.arange(2, num_layers + 1)
     n_rows = len(representations)
-    n_cols = len(token_types) + 1
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5.2 * n_cols, 4.0 * n_rows), squeeze=False)
+    n_cols = len(token_types) + 2
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(5.0 * n_cols, 4.0 * n_rows), squeeze=False)
 
     for row_idx, rep in enumerate(representations):
         for col_idx, tok in enumerate(token_types):
@@ -878,34 +925,43 @@ def _plot_similarity_grid(
             ax.set_yticklabels([str(i + 1) for i in tick_idx])
             fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
 
-        ax_curve = axes[row_idx, -1]
+        ax_adj = axes[row_idx, -2]
+        ax_final = axes[row_idx, -1]
         for tok in token_types:
             ls = "-" if tok == "cls" else "--"
             data = sim_results[rep][tok]
-            ax_curve.plot(
+            ax_adj.plot(
                 adj_layers,
                 data["adjacent"],
                 linestyle=ls,
                 marker="o",
                 markersize=3.5,
-                label=f"{TOKEN_LABELS[tok]} Adjacent (l, l-1)",
+                label=f"{TOKEN_LABELS[tok]} (l, l-1)",
             )
-            ax_curve.plot(
+            ax_final.plot(
                 layers,
                 data["to_final"],
                 linestyle=ls,
                 marker="s",
                 markersize=3.0,
-                alpha=0.85,
-                label=f"{TOKEN_LABELS[tok]} Final (l, {num_layers})",
+                label=f"{TOKEN_LABELS[tok]} (l, {num_layers})",
             )
-        ax_curve.set_title(f"{REP_LABELS[rep]} — Layer Transitions")
-        ax_curve.set_xlabel("Layer l")
-        ax_curve.set_ylabel(ylabel)
-        ax_curve.set_ylim(-0.02, 1.04)
-        ax_curve.set_xticks(layers if num_layers <= 16 else layers[::2])
-        ax_curve.grid(alpha=0.25)
-        ax_curve.legend(fontsize=7)
+
+        ax_adj.set_title(f"{REP_LABELS[rep]} — Adjacent Transitions (l, l-1)")
+        ax_adj.set_xlabel("Layer l")
+        ax_adj.set_ylabel(ylabel)
+        ax_adj.set_ylim(-0.02, 1.04)
+        ax_adj.set_xticks(layers if num_layers <= 16 else layers[::2])
+        ax_adj.grid(alpha=0.25)
+        ax_adj.legend(fontsize=8)
+
+        ax_final.set_title(f"{REP_LABELS[rep]} — Final-Layer Similarity (l, {num_layers})")
+        ax_final.set_xlabel("Layer l")
+        ax_final.set_ylabel(ylabel)
+        ax_final.set_ylim(-0.02, 1.04)
+        ax_final.set_xticks(layers if num_layers <= 16 else layers[::2])
+        ax_final.grid(alpha=0.25)
+        ax_final.legend(fontsize=8)
 
     fig.suptitle(f"{title_prefix}: {metric_title}", fontsize=13, y=0.995)
     fig.tight_layout()
@@ -1221,8 +1277,14 @@ def _render_all_plots(
     )
 
 
-def replot_from_run(run_dir: Path) -> Path:
-    """Regenerate all plots from saved metrics.npz and summary.json without recomputing metrics."""
+def replot_from_run(
+    run_dir: Path,
+    refit_powerlaw: bool = False,
+    spectrum_fit_min_rank: int = DEFAULT_SPECTRUM_FIT_MIN_RANK,
+    spectrum_fit_max_rank: int | None = DEFAULT_SPECTRUM_FIT_MAX_RANK,
+    spectrum_rel_tol: float = DEFAULT_SPECTRUM_REL_TOL,
+) -> Path:
+    """Regenerate all plots from saved metrics.npz and summary.json, optionally refitting power-law alpha/R^2."""
     summary_path = run_dir / "summary.json"
     metrics_path = run_dir / "metrics.npz"
     if not summary_path.is_file():
@@ -1235,6 +1297,7 @@ def replot_from_run(run_dir: Path) -> Path:
 
     dataset_name = str(summary["dataset_name"])
     model_name = str(summary["model_name"])
+    num_samples = int(summary["num_samples"])
     num_layers = int(summary["num_layers"])
     num_heads = int(summary["num_heads"])
     num_patches = int(summary["num_patches"])
@@ -1286,6 +1349,7 @@ def replot_from_run(run_dir: Path) -> Path:
     cos_results: dict[str, dict[str, np.ndarray]] = {}
 
     with np.load(metrics_path, allow_pickle=False) as m:
+        npz_data: dict[str, np.ndarray] = {k_name: np.asarray(m[k_name]) for k_name in m.files} if refit_powerlaw else {}
         for rep in reps:
             norm_results[rep] = {k_name: np.asarray(m[f"{rep}_norm_{k_name}"]) for k_name in norm_keys}
             cos_results[rep] = {k_name: np.asarray(m[f"{rep}_cls_patch_cos_{k_name}"]) for k_name in cos_keys}
@@ -1304,6 +1368,55 @@ def replot_from_run(run_dir: Path) -> Path:
                     }
 
         attn_stats = {k_name: np.asarray(m[f"attn_{k_name}"]) for k_name in attn_keys}
+
+    if refit_powerlaw:
+        print(
+            f"Refitting power-law alpha and R^2 in '{run_dir}' "
+            f"(fit_min_rank={spectrum_fit_min_rank}, fit_max_rank={spectrum_fit_max_rank}, rel_tol={spectrum_rel_tol})..."
+        )
+        for rep in reps:
+            for tok in toks:
+                eigvals_all = geom_results[rep][tok]["eigvals"]
+                alpha_arr = np.empty(num_layers, dtype=np.float64)
+                r2_arr = np.empty(num_layers, dtype=np.float64)
+                for layer_idx in range(num_layers):
+                    fit_res = fit_powerlaw_from_eigvals(
+                        eigvals=eigvals_all[layer_idx],
+                        num_samples=num_samples,
+                        fit_min_rank=spectrum_fit_min_rank,
+                        fit_max_rank=spectrum_fit_max_rank,
+                        rel_tol=spectrum_rel_tol,
+                    )
+                    alpha_arr[layer_idx] = fit_res["powerlaw_alpha"]
+                    r2_arr[layer_idx] = fit_res["powerlaw_r2"]
+
+                geom_results[rep][tok]["powerlaw_alpha"] = alpha_arr
+                geom_results[rep][tok]["powerlaw_r2"] = r2_arr
+                npz_data[f"{rep}_{tok}_powerlaw_alpha"] = alpha_arr
+                npz_data[f"{rep}_{tok}_powerlaw_r2"] = r2_arr
+                summary["layerwise_summary"][rep]["tokens"][tok]["powerlaw_alpha"] = alpha_arr.tolist()
+                summary["layerwise_summary"][rep]["tokens"][tok]["powerlaw_r2"] = r2_arr.tolist()
+
+        summary["spectrum_fit_min_rank"] = spectrum_fit_min_rank
+        summary["spectrum_fit_max_rank"] = spectrum_fit_max_rank
+        summary["spectrum_rel_tol"] = spectrum_rel_tol
+
+        tmp_metrics_path = run_dir / "metrics.tmp.npz"
+        tmp_summary_path = run_dir / "summary.tmp.json"
+        try:
+            np.savez_compressed(tmp_metrics_path, **npz_data)
+            with tmp_summary_path.open("w", encoding="utf-8") as f:
+                json.dump(summary, f, indent=2, sort_keys=True)
+                f.write("\n")
+            os.replace(tmp_metrics_path, metrics_path)
+            os.replace(tmp_summary_path, summary_path)
+        except Exception as exc:
+            print(f"Error saving refit power-law metrics to '{run_dir}': {exc}")
+            traceback.print_exc()
+            for tmp_path in (tmp_metrics_path, tmp_summary_path):
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            raise
 
     plots_dir = run_dir / "plots"
     title_prefix = f"{dataset_name} ({model_name})"
@@ -1347,7 +1460,8 @@ def analyze_features(
     id_samples: int = DEFAULT_ID_SAMPLES,
     attn_chunk_size: int = DEFAULT_ATTN_CHUNK_SIZE,
     spectrum_fit_min_rank: int = DEFAULT_SPECTRUM_FIT_MIN_RANK,
-    spectrum_fit_max_rank: int = DEFAULT_SPECTRUM_FIT_MAX_RANK,
+    spectrum_fit_max_rank: int | None = DEFAULT_SPECTRUM_FIT_MAX_RANK,
+    spectrum_rel_tol: float = DEFAULT_SPECTRUM_REL_TOL,
     seed: int = DEFAULT_SEED,
     overwrite: bool = False,
 ) -> Path:
@@ -1473,6 +1587,7 @@ def analyze_features(
                             x_layer,
                             fit_min_rank=spectrum_fit_min_rank,
                             fit_max_rank=spectrum_fit_max_rank,
+                            rel_tol=spectrum_rel_tol,
                         )
                         eigvals_all[layer_idx] = s_res["eigvals"]
                         spec_ent[layer_idx] = s_res["spectral_entropy"]
@@ -1584,6 +1699,7 @@ def analyze_features(
             "id_samples": min(id_samples, num_samples),
             "spectrum_fit_min_rank": spectrum_fit_min_rank,
             "spectrum_fit_max_rank": spectrum_fit_max_rank,
+            "spectrum_rel_tol": spectrum_rel_tol,
             "effective_rank_definition": "roy_vetterli_covariance_eigenvalues",
             "attention_entropy_definition": "renormalized_over_P_patches_nats",
             "seed": seed,
@@ -1597,6 +1713,7 @@ def analyze_features(
                             "spectral_entropy": geom_results[rep][tok]["spectral_entropy"].tolist(),
                             "effective_rank": geom_results[rep][tok]["effective_rank"].tolist(),
                             "powerlaw_alpha": geom_results[rep][tok]["powerlaw_alpha"].tolist(),
+                            "powerlaw_r2": geom_results[rep][tok]["powerlaw_r2"].tolist(),
                             "participation_ratio": geom_results[rep][tok]["participation_ratio"].tolist(),
                             "intrinsic_dim": geom_results[rep][tok]["intrinsic_dim"].tolist(),
                             "anisotropy": geom_results[rep][tok]["anisotropy"].tolist(),
@@ -1718,7 +1835,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--spectrum-fit-max-rank",
         type=int,
         default=DEFAULT_SPECTRUM_FIT_MAX_RANK,
-        help=f"Maximum rank k for power-law fit (default: {DEFAULT_SPECTRUM_FIT_MAX_RANK}).",
+        help="Maximum rank k for power-law fit (default: min(N, D), full spectrum).",
+    )
+    parser.add_argument(
+        "--spectrum-rel-tol",
+        type=float,
+        default=DEFAULT_SPECTRUM_REL_TOL,
+        help=f"Relative threshold lambda_k > rel_tol * lambda_1 to exclude numerical zeros (default: {DEFAULT_SPECTRUM_REL_TOL}).",
+    )
+    parser.add_argument(
+        "--refit-powerlaw",
+        action="store_true",
+        help="With --replot-dir, refit powerlaw_alpha and powerlaw_r2 from saved eigvals and update metrics.npz/summary.json.",
     )
     parser.add_argument(
         "--seed",
@@ -1738,7 +1866,13 @@ def main() -> None:
     """CLI entry point."""
     args = parse_args()
     if args.replot_dir is not None:
-        replot_from_run(args.replot_dir)
+        replot_from_run(
+            args.replot_dir,
+            refit_powerlaw=args.refit_powerlaw,
+            spectrum_fit_min_rank=args.spectrum_fit_min_rank,
+            spectrum_fit_max_rank=args.spectrum_fit_max_rank,
+            spectrum_rel_tol=args.spectrum_rel_tol,
+        )
         return
     analyze_features(
         features_dir=args.features_dir,
@@ -1753,6 +1887,7 @@ def main() -> None:
         attn_chunk_size=args.attn_chunk_size,
         spectrum_fit_min_rank=args.spectrum_fit_min_rank,
         spectrum_fit_max_rank=args.spectrum_fit_max_rank,
+        spectrum_rel_tol=args.spectrum_rel_tol,
         seed=args.seed,
         overwrite=args.overwrite,
     )

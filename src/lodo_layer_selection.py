@@ -89,6 +89,7 @@ def _pair_dataset_runs(
 
     paired: list[dict[str, Any]] = []
     ref_cfg: dict[str, Any] | None = None
+    label_keys: dict[str, str] = {}
 
     for ds_name in sorted(analysis_by_ds):
         adir, asum = analysis_by_ds[ds_name]
@@ -111,9 +112,11 @@ def _pair_dataset_runs(
             if tok not in a_toks or tok not in d_toks:
                 raise KeyError(f"Token '{tok}' missing for dataset '{ds_name}'.")
 
+        ds_label_key = str(dsum["label_key"])
+        label_keys[ds_name] = ds_label_key
+
         cfg = {
             "model_name": str(asum["model_name"]),
-            "label_key": str(dsum["label_key"]),
             "num_layers": int(asum["num_layers"]),
             "analysis_knn_ks": [int(k) for k in asum["knn_ks"]],
             "downstream_knn_ks": [int(k) for k in dsum["knn_ks"]],
@@ -132,10 +135,12 @@ def _pair_dataset_runs(
                 "dataset_name": ds_name,
                 "analysis_dir": adir,
                 "downstream_dir": ddir,
+                "label_key": ds_label_key,
             }
         )
 
     assert ref_cfg is not None
+    ref_cfg["label_keys"] = label_keys
     return paired, ref_cfg
 
 
@@ -375,6 +380,10 @@ def run_lodo_slice(
             desc = np.sort(test_cand_scores[t_idx])[::-1]
             top3_thresholds[t_idx] = float(desc[min(2, len(desc) - 1)])
 
+        train_oracle_gain_vs_last = test_train_oracle_scores - test_last_scores
+        train_oracle_gain_vs_test_oracle = test_train_oracle_scores - test_oracle_best_scores
+        train_oracle_top3_hit = (test_train_oracle_scores >= top3_thresholds - 1e-12).astype(np.float64)
+
         test_scores_mat = np.empty((n_metrics, n_tasks), dtype=np.float64)
         test_ranks_mat = np.empty((n_metrics, n_tasks), dtype=np.float64)
         gain_vs_last = np.empty((n_metrics, n_tasks), dtype=np.float64)
@@ -407,6 +416,9 @@ def run_lodo_slice(
                 "test_oracle_best_scores": test_oracle_best_scores,
                 "test_last_scores": test_last_scores,
                 "test_train_oracle_scores": test_train_oracle_scores,
+                "train_oracle_gain_vs_last": train_oracle_gain_vs_last,
+                "train_oracle_gain_vs_test_oracle": train_oracle_gain_vs_test_oracle,
+                "train_oracle_top3_hit": train_oracle_top3_hit,
                 "test_scores": test_scores_mat,
                 "test_ranks": test_ranks_mat,
                 "gain_vs_last": gain_vs_last,
@@ -439,6 +451,9 @@ def run_lodo_slice(
     avg_test_oracle_best_scores = np.mean([f["test_oracle_best_scores"] for f in folds], axis=0)
     avg_test_last_scores = np.mean([f["test_last_scores"] for f in folds], axis=0)
     avg_test_train_oracle_scores = np.mean([f["test_train_oracle_scores"] for f in folds], axis=0)
+    avg_train_oracle_gain_vs_last = np.mean([f["train_oracle_gain_vs_last"] for f in folds], axis=0)
+    avg_train_oracle_gain_vs_test_oracle = np.mean([f["train_oracle_gain_vs_test_oracle"] for f in folds], axis=0)
+    avg_train_oracle_top3_hit = np.mean([f["train_oracle_top3_hit"] for f in folds], axis=0)
 
     # Overall metric ranking across all D folds (lowest mean test rank / highest mean gain)
     overall_best_metric_idx = int(np.argmin(avg_test_ranks.mean(axis=1)))
@@ -466,6 +481,9 @@ def run_lodo_slice(
             "test_oracle_best_scores": avg_test_oracle_best_scores,
             "test_last_scores": avg_test_last_scores,
             "test_train_oracle_scores": avg_test_train_oracle_scores,
+            "train_oracle_gain_vs_last": avg_train_oracle_gain_vs_last,
+            "train_oracle_gain_vs_test_oracle": avg_train_oracle_gain_vs_test_oracle,
+            "train_oracle_top3_hit": avg_train_oracle_top3_hit,
             "overall_best_metric_idx": overall_best_metric_idx,
             "best_metric_per_fold": [metric_keys[f["best_metric_idx"]] for f in folds],
         },
@@ -486,14 +504,22 @@ def _plot_lodo_heatmap(
     title: str,
     cbar_label: str,
     mode: str,
+    train_oracle_row: np.ndarray | None = None,
+    train_oracle_label: str = "Train Oracle",
 ) -> None:
-    """Plot metrics x tasks heatmap with a Mean summary column and Auto-Selected (m*) bottom row."""
+    """Plot metrics x tasks heatmap with a Mean summary column and Auto-Selected / Train Oracle summary rows."""
     # mat shape: (M, T), auto_row shape: (T,)
-    full_body = np.vstack([mat, auto_row[None, :]])  # shape: (M + 1, T)
-    row_means = full_body.mean(axis=1, keepdims=True)  # shape: (M + 1, 1)
-    display_mat = np.hstack([full_body, row_means])  # shape: (M + 1, T + 1)
+    summary_rows = [auto_row[None, :]]
+    summary_labels = ["[★] Auto-Selected (m*)"]
+    if train_oracle_row is not None:
+        summary_rows.append(train_oracle_row[None, :])
+        summary_labels.append(train_oracle_label)
 
-    all_rows = row_labels + ["[★] Auto-Selected (m*)"]
+    full_body = np.vstack([mat, *summary_rows])  # shape: (M + S, T)
+    row_means = full_body.mean(axis=1, keepdims=True)  # shape: (M + S, 1)
+    display_mat = np.hstack([full_body, row_means])  # shape: (M + S, T + 1)
+
+    all_rows = row_labels + summary_labels
     all_cols = col_labels + ["Mean"]
     n_rows, n_cols = display_mat.shape
 
@@ -526,9 +552,9 @@ def _plot_lodo_heatmap(
     ax.set_yticks(np.arange(n_rows))
     ax.set_yticklabels(all_rows, fontsize=9)
 
-    # Separator lines before Mean column and Auto-Selected row
+    # Separator lines before Mean column and before bottom summary rows
     ax.axvline(n_cols - 1.5, color="#222222", linewidth=1.6)
-    ax.axhline(n_rows - 1.5, color="#222222", linewidth=1.6)
+    ax.axhline(int(mat.shape[0]) - 0.5, color="#222222", linewidth=1.6)
 
     for i in range(n_rows):
         for j in range(n_cols):
@@ -620,10 +646,10 @@ def _format_report_section(
         lines.append(
             f"{'Train Oracle Baseline':<24} {'--':>3} {'L' + str(fold['train_oracle_layer']):>4} "
             f"{fold['train_oracle_mean_rank']:>6.2f} "
-            f"{float((fold['test_train_oracle_scores'] - fold['test_last_scores']).mean()):>+8.4f} "
+            f"{float(fold['train_oracle_gain_vs_last'].mean()):>+8.4f} "
             f"{0.0:>+8.4f} "
-            f"{float((fold['test_train_oracle_scores'] - fold['test_oracle_best_scores']).mean()):>+8.4f} "
-            f"{'--':>5} {tr_or_strs}"
+            f"{float(fold['train_oracle_gain_vs_test_oracle'].mean()):>+8.4f} "
+            f"{float(fold['train_oracle_top3_hit'].mean()):>5.2f} {tr_or_strs}"
         )
         lines.append("-" * len(header))
 
@@ -664,12 +690,20 @@ def _format_report_section(
 
     avg_oracle_strs = " ".join(f"{avg['test_oracle_best_scores'][t]:>{col_w}.4f}" for t in range(n_tasks))
     avg_last_strs = " ".join(f"{avg['test_last_scores'][t]:>{col_w}.4f}" for t in range(n_tasks))
+    avg_train_oracle_strs = " ".join(f"{avg['test_train_oracle_scores'][t]:>{col_w}.4f}" for t in range(n_tasks))
     avg_auto_strs = " ".join(f"{avg['auto_test_scores'][t]:>{col_w}.4f}" for t in range(n_tasks))
     lines.append(
         f"{'Avg Test Oracle Score':<24} {'--':>6} {'--':>8} {'--':>8} {'--':>8} {'--':>5} {avg_oracle_strs}"
     )
     lines.append(
         f"{'Avg Last Layer Score':<24} {'--':>6} {'--':>8} {'--':>8} {'--':>8} {'--':>5} {avg_last_strs}"
+    )
+    lines.append(
+        f"{'Avg Train Oracle':<24} {'--':>6} "
+        f"{float(avg['train_oracle_gain_vs_last'].mean()):>+8.4f} "
+        f"{0.0:>+8.4f} "
+        f"{float(avg['train_oracle_gain_vs_test_oracle'].mean()):>+8.4f} "
+        f"{float(avg['train_oracle_top3_hit'].mean()):>5.2f} {avg_train_oracle_strs}"
     )
     lines.append(
         f"{'[*] Auto-Selected (m*)':<24} {'--':>6} "
@@ -703,7 +737,7 @@ def _render_slice_plots(
     tok: str,
     score_type: str,
     model_name: str,
-    label_key: str,
+    label_keys: dict[str, str],
     layer_range: str,
 ) -> None:
     """Render all 4 heatmaps per fold and for the 3-fold average."""
@@ -735,9 +769,10 @@ def _render_slice_plots(
 
         subtitle = (
             f"Test={test_ds} | TrainOracle=L{fold['train_oracle_layer']} | "
-            f"Last=L{int(cand_layers[-1])} | {model_name} ({label_key}, {rep}, {tok_title}, {layer_span})"
+            f"Last=L{int(cand_layers[-1])} | {model_name} ({label_keys[test_ds]}, {rep}, {tok_title}, {layer_span})"
         )
 
+        tr_oracle_lbl = f"Train Oracle (L{fold['train_oracle_layer']})"
         _plot_lodo_heatmap(
             fold_dir / f"{rep_prefix}01_gain_vs_last_{score_type}_{tok}.png",
             fold["gain_vs_last"],
@@ -747,6 +782,8 @@ def _render_slice_plots(
             title=f"Gain vs Last Layer — {score_title}\n{subtitle}",
             cbar_label=f"Score Gain vs L{int(cand_layers[-1])}",
             mode="diverging",
+            train_oracle_row=fold["train_oracle_gain_vs_last"],
+            train_oracle_label=tr_oracle_lbl,
         )
         _plot_lodo_heatmap(
             fold_dir / f"{rep_prefix}02_gain_vs_train_oracle_{score_type}_{tok}.png",
@@ -767,6 +804,8 @@ def _render_slice_plots(
             title=f"Gain vs Per-Task Test Oracle — {score_title}\n{subtitle}",
             cbar_label="Score Diff vs Test Oracle (≤ 0)",
             mode="nonpos",
+            train_oracle_row=fold["train_oracle_gain_vs_test_oracle"],
+            train_oracle_label=tr_oracle_lbl,
         )
         _plot_lodo_heatmap(
             fold_dir / f"{rep_prefix}04_top3_hit_rate_{score_type}_{tok}.png",
@@ -777,6 +816,8 @@ def _render_slice_plots(
             title=f"Top-3 Layer Hit Rate — {score_title}\n{subtitle}",
             cbar_label="Top-3 Hit (0 or 1)",
             mode="hit_binary",
+            train_oracle_row=fold["train_oracle_top3_hit"],
+            train_oracle_label=tr_oracle_lbl,
         )
 
     # Average across folds
@@ -795,11 +836,18 @@ def _render_slice_plots(
         avg_col_labels.append(f"{t_lbl}\n(Best: {best_ls})")
 
     ds_order_str = "/".join(ds_names)
+    unique_lkeys = set(label_keys[ds] for ds in ds_names)
+    label_key_summary = (
+        next(iter(unique_lkeys))
+        if len(unique_lkeys) == 1
+        else ",".join(f"{ds}={label_keys[ds]}" for ds in ds_names)
+    )
     avg_subtitle = (
         f"{len(res['folds'])}-Fold LODO Avg ({ds_order_str}) | "
-        f"{model_name} ({label_key}, {rep}, {tok_title}, {layer_span})"
+        f"{model_name} ({label_key_summary}, {rep}, {tok_title}, {layer_span})"
     )
 
+    avg_tr_oracle_lbl = "Train Oracle (" + "/".join(f"L{f['train_oracle_layer']}" for f in res["folds"]) + ")"
     _plot_lodo_heatmap(
         avg_dir / f"{rep_prefix}01_gain_vs_last_{score_type}_{tok}.png",
         avg["gain_vs_last"],
@@ -809,6 +857,8 @@ def _render_slice_plots(
         title=f"Mean Gain vs Last Layer (L{int(cand_layers[-1])}) — {score_title}\n{avg_subtitle}",
         cbar_label=f"Mean Score Gain vs L{int(cand_layers[-1])}",
         mode="diverging",
+        train_oracle_row=avg["train_oracle_gain_vs_last"],
+        train_oracle_label=avg_tr_oracle_lbl,
     )
     _plot_lodo_heatmap(
         avg_dir / f"{rep_prefix}02_gain_vs_train_oracle_{score_type}_{tok}.png",
@@ -829,6 +879,8 @@ def _render_slice_plots(
         title=f"Mean Gain vs Per-Task Test Oracle — {score_title}\n{avg_subtitle}",
         cbar_label="Mean Diff vs Test Oracle (≤ 0)",
         mode="nonpos",
+        train_oracle_row=avg["train_oracle_gain_vs_test_oracle"],
+        train_oracle_label=avg_tr_oracle_lbl,
     )
     _plot_lodo_heatmap(
         avg_dir / f"{rep_prefix}04_top3_hit_rate_{score_type}_{tok}.png",
@@ -839,6 +891,8 @@ def _render_slice_plots(
         title=f"Mean Top-3 Layer Hit Rate — {score_title}\n{avg_subtitle}",
         cbar_label="Top-3 Hit Rate",
         mode="hit_avg",
+        train_oracle_row=avg["train_oracle_top3_hit"],
+        train_oracle_label=avg_tr_oracle_lbl,
     )
 
 
@@ -864,7 +918,13 @@ def run_lodo(
     dataset_names = [entry["dataset_name"] for entry in paired]
     num_layers = int(cfg["num_layers"])
     model_name = str(cfg["model_name"])
-    label_key = str(cfg["label_key"])
+    label_keys: dict[str, str] = cfg["label_keys"]
+    unique_lkeys = set(label_keys.values())
+    label_key_summary = (
+        next(iter(unique_lkeys))
+        if len(unique_lkeys) == 1
+        else ",".join(f"{ds}={label_keys[ds]}" for ds in dataset_names)
+    )
     analysis_knn_ks: list[int] = cfg["analysis_knn_ks"]
     downstream_knn_ks: list[int] = cfg["downstream_knn_ks"]
     retrieval_ks: list[int] = cfg["retrieval_ks"]
@@ -889,14 +949,14 @@ def run_lodo(
 
     print(
         f"Running {len(dataset_names)}-fold LODO ({dataset_names}) for '{model_name}' "
-        f"[label_key={label_key}, reps={reps}, layer_range={layer_range}, "
+        f"[label_keys={label_key_summary}, reps={reps}, layer_range={layer_range}, "
         f"include_monotonic={include_monotonic}] -> '{output_dir}'"
     )
 
     npz_payload: dict[str, np.ndarray] = {}
     summary_results: dict[str, Any] = {}
     report_sections: list[str] = [
-        f"LODO Layer Selection Report | model={model_name} | label_key={label_key} | "
+        f"LODO Layer Selection Report | model={model_name} | label_keys={label_key_summary} | "
         f"datasets={dataset_names} | layer_range={layer_range} | include_monotonic={include_monotonic}\n"
     ]
 
@@ -978,7 +1038,7 @@ def run_lodo(
                             tok=tok,
                             score_type=score_type,
                             model_name=model_name,
-                            label_key=label_key,
+                            label_keys=label_keys,
                             layer_range=layer_range,
                         )
                         report_sections.append(
@@ -1001,6 +1061,9 @@ def run_lodo(
                             "auto_gain_vs_train_oracle",
                             "auto_gain_vs_test_oracle",
                             "auto_top3_hit",
+                            "train_oracle_gain_vs_last",
+                            "train_oracle_gain_vs_test_oracle",
+                            "train_oracle_top3_hit",
                         ):
                             npz_payload[f"{base_k}_avg_{arr_name}"] = res["avg"][arr_name]
 
@@ -1016,6 +1079,9 @@ def run_lodo(
                                 "gain_vs_test_oracle",
                                 "top3_hit",
                                 "auto_test_scores",
+                                "train_oracle_gain_vs_last",
+                                "train_oracle_gain_vs_test_oracle",
+                                "train_oracle_top3_hit",
                             ):
                                 npz_payload[f"{base_k}_{fds}_{arr_name}"] = np.asarray(fold[arr_name])
 
@@ -1026,6 +1092,8 @@ def run_lodo(
                                 fold["test_dataset"]: {
                                     "train_datasets": fold["train_datasets"],
                                     "train_oracle_layer": fold["train_oracle_layer"],
+                                    "train_oracle_mean_gain_vs_last": float(fold["train_oracle_gain_vs_last"].mean()),
+                                    "train_oracle_mean_top3_hit_rate": float(fold["train_oracle_top3_hit"].mean()),
                                     "best_metric_key": metric_keys[fold["best_metric_idx"]],
                                     "best_metric_train_mean_rank": float(
                                         fold["mean_train_metric_rank"][fold["best_metric_idx"]]
@@ -1081,6 +1149,11 @@ def run_lodo(
                                 "auto_mean_gain_vs_train_oracle": float(res["avg"]["auto_gain_vs_train_oracle"].mean()),
                                 "auto_mean_gain_vs_test_oracle": float(res["avg"]["auto_gain_vs_test_oracle"].mean()),
                                 "auto_mean_top3_hit_rate": float(res["avg"]["auto_top3_hit"].mean()),
+                                "train_oracle_mean_gain_vs_last": float(res["avg"]["train_oracle_gain_vs_last"].mean()),
+                                "train_oracle_mean_gain_vs_test_oracle": float(
+                                    res["avg"]["train_oracle_gain_vs_test_oracle"].mean()
+                                ),
+                                "train_oracle_mean_top3_hit_rate": float(res["avg"]["train_oracle_top3_hit"].mean()),
                             },
                         }
         finally:
@@ -1098,7 +1171,7 @@ def run_lodo(
             "output_dir": str(output_dir),
             "dataset_names": dataset_names,
             "model_name": model_name,
-            "label_key": label_key,
+            "label_keys": label_keys,
             "num_layers": num_layers,
             "layer_range": layer_range,
             "include_monotonic": include_monotonic,

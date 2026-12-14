@@ -69,7 +69,7 @@ Evaluate every layer's CLS, mean patch, and CLS+mean patch representations acros
 sbatch jobs/eval_downstream.sbatch /p/project1/hai_1421/shared/group4/data/features/acevedo/dinobloom_l
 ```
 
-Optional forwarded flags include `--label-key labels_fine` (for Acevedo's 13 fine classes) and `--representations attn ffn block` (defaults to `block` only).
+Optional forwarded flags include `--label-key labels` (to use Acevedo's 8 coarse classes instead of the default `labels_fine` 13 fine classes) and `--representations attn ffn block` (defaults to `block` only).
 
 ---
 
