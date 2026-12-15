@@ -19,7 +19,7 @@ Usage: sbatch $(basename "$0") <features_dir> [extra args...]
 Arguments:
   features_dir   Extracted feature folder containing manifest.json and .npy files
   extra args     Optional flags forwarded to src/ablate_anisotropy_downstream.py
-                 (e.g. --label-key labels, --abtt-k 3, --whitening-beta 0.5, --overwrite)
+                 (e.g. --label-key labels, --abtt-k 3, --pca-dim 256, --whitening-beta 0.5, --overwrite)
 EOF
 }
 

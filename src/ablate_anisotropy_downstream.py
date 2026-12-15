@@ -23,6 +23,7 @@ _SRC_DIR = Path(__file__).resolve().parent
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+import analyze_layerwise as al
 import eval_downstream as ed
 
 ABLATION_VARIANTS: tuple[str, ...] = (
@@ -31,14 +32,23 @@ ABLATION_VARIANTS: tuple[str, ...] = (
     "abtt",
     "standardization",
     "soft_whitening",
+    "pca_truncation",
+    "pca_soft_whitening",
 )
-TRAINED_PROBE_VARIANTS: tuple[str, ...] = ("raw", "abtt", "soft_whitening")
+TRAINED_PROBE_VARIANTS: tuple[str, ...] = (
+    "raw",
+    "abtt",
+    "soft_whitening",
+    "pca_truncation",
+    "pca_soft_whitening",
+)
 TRAINED_PROBE_VARIANT_SET: frozenset[str] = frozenset(TRAINED_PROBE_VARIANTS)
 
 DEFAULT_ABTT_K: int = 3
 DEFAULT_WHITENING_BETA: float = 0.5
 DEFAULT_WHITENING_EPS: float = 1e-5
 DEFAULT_STD_EPS: float = 1e-6
+DEFAULT_PCA_DIM: int = 256
 
 VARIANT_LABELS: dict[str, str] = {
     "raw": "Raw",
@@ -46,6 +56,8 @@ VARIANT_LABELS: dict[str, str] = {
     "abtt": "ABTT",
     "standardization": "Standardization",
     "soft_whitening": "Soft Whitening",
+    "pca_truncation": "PCA Truncation",
+    "pca_soft_whitening": "PCA + Soft Whitening",
 }
 VARIANT_COLORS: dict[str, str] = {
     "raw": "#333333",
@@ -53,6 +65,8 @@ VARIANT_COLORS: dict[str, str] = {
     "abtt": "#ff7f0e",
     "standardization": "#9467bd",
     "soft_whitening": "#2ca02c",
+    "pca_truncation": "#d62728",
+    "pca_soft_whitening": "#17becf",
 }
 VARIANT_MARKERS: dict[str, str] = {
     "raw": "o",
@@ -60,9 +74,12 @@ VARIANT_MARKERS: dict[str, str] = {
     "abtt": "^",
     "standardization": "D",
     "soft_whitening": "v",
+    "pca_truncation": "P",
+    "pca_soft_whitening": "X",
 }
 TOKEN_TYPES: tuple[str, str] = ("cls", "patch_mean")
 TOKEN_LABELS: dict[str, str] = {"cls": "CLS Token", "patch_mean": "Mean Patch Token"}
+GEOMETRY_METRICS: tuple[str, str, str] = ("anisotropy", "powerlaw_alpha", "effective_rank")
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +101,17 @@ def compute_exact_anisotropy(x: np.ndarray) -> float:
     return float((float(np.dot(sum_vec, sum_vec)) - n_samples) / (n_samples * (n_samples - 1)))
 
 
+def _compute_geometry_metrics(x: np.ndarray) -> dict[str, float]:
+    """Compute test-set anisotropy, covariance power-law exponent alpha, and Roy-Vetterli effective rank."""
+    aniso = compute_exact_anisotropy(x)
+    spec = al.compute_spectral_metrics(x)
+    return {
+        "anisotropy": aniso,
+        "powerlaw_alpha": float(spec["powerlaw_alpha"]),
+        "effective_rank": float(spec["effective_rank"]),
+    }
+
+
 def fit_apply_single_token(
     x_ref: np.ndarray,
     others: list[np.ndarray],
@@ -92,6 +120,7 @@ def fit_apply_single_token(
     whitening_beta: float = DEFAULT_WHITENING_BETA,
     whitening_eps: float = DEFAULT_WHITENING_EPS,
     std_eps: float = DEFAULT_STD_EPS,
+    pca_dim: int = DEFAULT_PCA_DIM,
     pre_standardize: bool = False,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     """Fit post-processing strictly on x_ref (float64), apply to x_ref and others, and return float32."""
@@ -164,6 +193,26 @@ def fit_apply_single_token(
         # ZCA soft whitening matrix W = U diag(inv_pow) U^T, shape: (D, D)
         zca_mat = (eigvecs * inv_pow[None, :]) @ eigvecs.T
         transformed = [((arr - mu) @ zca_mat).astype(np.float32) for arr in arrays_f64]
+        return transformed[0], transformed[1:]
+
+    if variant in ("pca_truncation", "pca_soft_whitening"):
+        if pca_dim < 1:
+            raise ValueError(f"pca_dim must be >= 1, got {pca_dim}.")
+        k_keep = min(int(pca_dim), dim)
+        # eigh returns eigenvalues in ascending order; keep top k_keep in descending order
+        top_vals = np.maximum(eigvals[-k_keep:][::-1], 0.0)  # shape: (k_keep,)
+        top_vecs = eigvecs[:, -k_keep:][:, ::-1]  # shape: (D, k_keep)
+        if variant == "pca_truncation":
+            # projected shape: (N, k_keep)
+            transformed = [((arr - mu) @ top_vecs).astype(np.float32) for arr in arrays_f64]
+            return transformed[0], transformed[1:]
+        if whitening_eps <= 0.0:
+            raise ValueError(f"whitening_eps must be > 0, got {whitening_eps}.")
+        if whitening_beta < 0.0:
+            raise ValueError(f"whitening_beta must be >= 0, got {whitening_beta}.")
+        inv_pow = (top_vals + float(whitening_eps)) ** (-0.5 * float(whitening_beta))
+        # PCA-truncated soft whitening shape: (N, k_keep)
+        transformed = [(((arr - mu) @ top_vecs) * inv_pow[None, :]).astype(np.float32) for arr in arrays_f64]
         return transformed[0], transformed[1:]
 
     raise ValueError(f"Unhandled variant '{variant}'.")
@@ -276,38 +325,48 @@ def _combine_split_tuple(
 
 def _plot_anisotropy_by_variant(
     out_path: Path,
-    anisotropy_by_variant: dict[str, dict[str, np.ndarray]],
+    geometry_by_variant: dict[str, dict[str, dict[str, np.ndarray]]],
     variants: list[str],
     num_layers: int,
     title_prefix: str,
 ) -> None:
-    """Plot test-set post-processed anisotropy across layers for each variant."""
+    """Plot test-set anisotropy, power-law exponent alpha, and effective rank across variants."""
     layers = np.arange(1, num_layers + 1)
-    fig, axes = plt.subplots(1, 2, figsize=(13.0, 4.6), squeeze=False, sharex=True)
+    row_specs: tuple[tuple[str, str, str, tuple[float, float] | None], ...] = (
+        ("anisotropy", "Test Set Anisotropy", "Mean Pairwise Cosine Similarity", (-0.05, 1.05)),
+        ("powerlaw_alpha", "Power-Law Exponent α̂", "Decay Exponent α̂ (λ_k ~ k^-α)", None),
+        ("effective_rank", "Effective Rank (Roy–Vetterli)", "Effective Rank", None),
+    )
+    n_rows = len(row_specs)
+    fig, axes = plt.subplots(n_rows, len(TOKEN_TYPES), figsize=(13.0, 3.75 * n_rows), squeeze=False, sharex=True)
 
-    for c_idx, tok in enumerate(TOKEN_TYPES):
-        ax = axes[0, c_idx]
-        for v in variants:
-            vals = anisotropy_by_variant[v][tok]
-            ax.plot(
-                layers,
-                vals,
-                marker=VARIANT_MARKERS[v],
-                markersize=3.8,
-                linewidth=1.8,
-                color=VARIANT_COLORS[v],
-                label=VARIANT_LABELS[v],
-            )
-        ax.set_title(f"{TOKEN_LABELS[tok]} — Test Set Anisotropy")
-        ax.set_xlabel("Layer")
-        ax.set_ylabel("Mean Pairwise Cosine Similarity")
-        ax.set_ylim(-0.05, 1.05)
-        ax.axhline(0.0, color="#888888", linestyle=":", linewidth=0.9)
-        ax.set_xticks(layers if num_layers <= 16 else layers[::2])
-        ax.grid(alpha=0.25)
-        ax.legend(fontsize=8)
+    for r_idx, (metric_key, metric_title, ylabel, ylim) in enumerate(row_specs):
+        for c_idx, tok in enumerate(TOKEN_TYPES):
+            ax = axes[r_idx, c_idx]
+            for v in variants:
+                vals = geometry_by_variant[v][tok][metric_key]
+                ax.plot(
+                    layers,
+                    vals,
+                    marker=VARIANT_MARKERS[v],
+                    markersize=3.6,
+                    linewidth=1.7,
+                    color=VARIANT_COLORS[v],
+                    label=VARIANT_LABELS[v],
+                )
+            ax.set_title(f"{TOKEN_LABELS[tok]} — {metric_title}")
+            ax.set_ylabel(ylabel)
+            if ylim is not None:
+                ax.set_ylim(*ylim)
+                ax.axhline(0.0, color="#888888", linestyle=":", linewidth=0.9)
+            if r_idx == n_rows - 1:
+                ax.set_xlabel("Layer")
+                ax.set_xticks(layers if num_layers <= 16 else layers[::2])
+            ax.grid(alpha=0.25)
+            if r_idx == 0:
+                ax.legend(fontsize=8)
 
-    fig.suptitle(f"{title_prefix}: Test Set Anisotropy Before vs. After Post-Processing", fontsize=13, y=0.995)
+    fig.suptitle(f"{title_prefix}: Test Set Geometry Before vs. After Post-Processing", fontsize=13, y=0.995)
     fig.tight_layout()
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
@@ -525,7 +584,7 @@ def _render_comparison_plots(
     rep: str,
     prefix: str,
     variants: list[str],
-    anisotropy_by_variant: dict[str, dict[str, np.ndarray]],
+    geometry_by_variant: dict[str, dict[str, dict[str, np.ndarray]]],
     results_by_variant: dict[str, dict[str, dict[str, np.ndarray]]],
     ks: list[int],
     ret_ks: list[int],
@@ -537,7 +596,7 @@ def _render_comparison_plots(
     comp_dir.mkdir(parents=True, exist_ok=True)
     _plot_anisotropy_by_variant(
         comp_dir / f"{prefix}01_anisotropy_by_variant.png",
-        anisotropy_by_variant=anisotropy_by_variant,
+        geometry_by_variant=geometry_by_variant,
         variants=variants,
         num_layers=num_layers,
         title_prefix=title_prefix,
@@ -582,7 +641,7 @@ def _format_ablation_report(
     label_key: str,
     reps: list[str],
     variants: list[str],
-    anisotropy_all: dict[str, dict[str, dict[str, np.ndarray]]],
+    geometry_all: dict[str, dict[str, dict[str, dict[str, np.ndarray]]]],
     results_all: dict[str, dict[str, dict[str, dict[str, np.ndarray]]]],
     ks: list[int],
     ret_ks: list[int],
@@ -592,11 +651,12 @@ def _format_ablation_report(
     whitening_beta: float,
     whitening_eps: float,
     std_eps: float,
+    pca_dim: int = DEFAULT_PCA_DIM,
 ) -> str:
     """Build concise side-by-side text report across ablation variants."""
     lines: list[str] = [
         f"Anisotropy Post-Processing Ablation Report | dataset={dataset_name} | model={model_name} | "
-        f"label_key={label_key} | variants={variants} | abtt_k={abtt_k} | "
+        f"label_key={label_key} | variants={variants} | abtt_k={abtt_k} | pca_dim={pca_dim} | "
         f"whitening_beta={whitening_beta} | whitening_eps={whitening_eps} | std_eps={std_eps}",
         "",
     ]
@@ -606,14 +666,19 @@ def _format_ablation_report(
         lines.append(f"REPRESENTATION: {rep}")
         lines.append("=" * 108)
         prev_l = max(1, num_layers - 1)
-        lines.append(f"Test Set Anisotropy Summary (Mean / L{prev_l} / L{num_layers}):")
-        for tok in TOKEN_TYPES:
-            parts = []
-            for v in variants:
-                a = anisotropy_all[rep][v][tok]
-                prev_s = f"{a[-2]:.3f}" if num_layers >= 2 else "n/a"
-                parts.append(f"{v}: mean={a.mean():.3f}, L{prev_l}={prev_s}, L{num_layers}={a[-1]:.3f}")
-            lines.append(f"  {tok:<10} | " + " | ".join(parts))
+        for m_key, m_title in (
+            ("anisotropy", "Test Set Anisotropy Summary"),
+            ("powerlaw_alpha", "Test Set Power-Law Exponent α̂ Summary"),
+            ("effective_rank", "Test Set Effective Rank Summary"),
+        ):
+            lines.append(f"{m_title} (Mean / L{prev_l} / L{num_layers}):")
+            for tok in TOKEN_TYPES:
+                parts = []
+                for v in variants:
+                    arr = geometry_all[rep][v][tok][m_key]
+                    prev_s = f"{arr[-2]:.3f}" if num_layers >= 2 else "n/a"
+                    parts.append(f"{v}: mean={arr.mean():.3f}, L{prev_l}={prev_s}, L{num_layers}={arr[-1]:.3f}")
+                lines.append(f"  {tok:<10} | " + " | ".join(parts))
 
         for sc, sc_title in (("accuracy", "Accuracy"), ("weighted_f1", "Weighted F1"), ("tail_f1", "Tail-Class F1")):
             tasks: list[tuple[str, str, bool]] = (
@@ -666,6 +731,65 @@ def _format_ablation_report(
 # ---------------------------------------------------------------------------
 
 
+def _backfill_geometry_metrics(
+    features_dir: Path,
+    train_idx: np.ndarray,
+    test_idx: np.ndarray,
+    reps: list[str],
+    variants: list[str],
+    num_layers: int,
+    hparams: dict[str, Any],
+) -> dict[str, dict[str, dict[str, dict[str, np.ndarray]]]]:
+    """Recompute test-set geometry curves (anisotropy, powerlaw_alpha, effective_rank) from saved features."""
+    if not features_dir.is_dir():
+        raise FileNotFoundError(f"Cannot backfill spectral geometry: missing features_dir '{features_dir}'.")
+    abtt_k = int(hparams["abtt_k"])
+    whitening_beta = float(hparams["whitening_beta"])
+    whitening_eps = float(hparams["whitening_eps"])
+    std_eps = float(hparams["std_eps"])
+    pca_dim = int(hparams["pca_dim"]) if "pca_dim" in hparams else DEFAULT_PCA_DIM
+
+    geometry_all: dict[str, dict[str, dict[str, dict[str, np.ndarray]]]] = {
+        rep: {
+            v: {
+                tok: {mk: np.empty(num_layers, dtype=np.float64) for mk in GEOMETRY_METRICS}
+                for tok in TOKEN_TYPES
+            }
+            for v in variants
+        }
+        for rep in reps
+    }
+
+    for rep in reps:
+        cls_mm = np.load(features_dir / f"cls_{rep}.npy", mmap_mode="r")
+        patch_mm = np.load(features_dir / f"patch_mean_{rep}.npy", mmap_mode="r")
+        try:
+            for layer_idx in range(num_layers):
+                cls_all = np.array(cls_mm[:, layer_idx, :], dtype=np.float32, copy=True)
+                patch_all = np.array(patch_mm[:, layer_idx, :], dtype=np.float32, copy=True)
+                for v in variants:
+                    for tok, arr_all in (("cls", cls_all), ("patch_mean", patch_all)):
+                        _, [te_cos_np] = fit_apply_single_token(
+                            arr_all[train_idx],
+                            [arr_all[test_idx]],
+                            variant=v,
+                            abtt_k=abtt_k,
+                            whitening_beta=whitening_beta,
+                            whitening_eps=whitening_eps,
+                            std_eps=std_eps,
+                            pca_dim=pca_dim,
+                            pre_standardize=False,
+                        )
+                        gm = _compute_geometry_metrics(te_cos_np)
+                        for mk in GEOMETRY_METRICS:
+                            geometry_all[rep][v][tok][mk][layer_idx] = gm[mk]
+        finally:
+            del cls_mm
+            del patch_mm
+
+    return geometry_all
+
+
 def replot_ablation_run(ablation_dir: Path) -> Path:
     """Regenerate all per-variant plots and comparison_plots/ from saved metrics and ablation_summary.json."""
     summary_path = ablation_dir / "ablation_summary.json"
@@ -690,7 +814,11 @@ def replot_ablation_run(ablation_dir: Path) -> Path:
     num_layers = int(ab_sum["num_layers"])
 
     results_all: dict[str, dict[str, dict[str, dict[str, np.ndarray]]]] = {r: {} for r in reps}
-    anisotropy_all: dict[str, dict[str, dict[str, np.ndarray]]] = {r: {} for r in reps}
+    geometry_all: dict[str, dict[str, dict[str, dict[str, np.ndarray]]]] = {r: {} for r in reps}
+    variant_summaries: dict[str, dict[str, Any]] = {}
+    need_backfill = False
+    ref_train_idx: np.ndarray | None = None
+    ref_test_idx: np.ndarray | None = None
 
     print(f"Replotting ablation run '{ablation_dir}'...")
     for v in variants:
@@ -698,12 +826,25 @@ def replot_ablation_run(ablation_dir: Path) -> Path:
         ed.replot_from_run(v_dir)
         with (v_dir / "summary.json").open("r", encoding="utf-8") as f:
             v_sum = json.load(f)
-        v_aniso = v_sum["postprocess"]["test_anisotropy"]
+        variant_summaries[v] = v_sum
+        pp = v_sum["postprocess"]
+        if ("test_powerlaw_alpha" not in pp) or ("test_effective_rank" not in pp):
+            need_backfill = True
+
         with np.load(v_dir / "metrics.npz", allow_pickle=False) as m:
+            if ref_train_idx is None:
+                ref_train_idx = np.asarray(m["train_idx"], dtype=np.int64)
+                ref_test_idx = np.asarray(m["test_idx"], dtype=np.int64)
             for rep in reps:
-                anisotropy_all[rep][v] = {
-                    tok: np.asarray(v_aniso[rep][tok], dtype=np.float64) for tok in TOKEN_TYPES
-                }
+                if not need_backfill:
+                    geometry_all[rep][v] = {
+                        tok: {
+                            "anisotropy": np.asarray(pp["test_anisotropy"][rep][tok], dtype=np.float64),
+                            "powerlaw_alpha": np.asarray(pp["test_powerlaw_alpha"][rep][tok], dtype=np.float64),
+                            "effective_rank": np.asarray(pp["test_effective_rank"][rep][tok], dtype=np.float64),
+                        }
+                        for tok in TOKEN_TYPES
+                    }
                 results_all[rep][v] = {}
                 for img_rep in ed.IMAGE_REP_NAMES:
                     key_prefix = f"{rep}_{img_rep}_"
@@ -712,6 +853,86 @@ def replot_ablation_run(ablation_dir: Path) -> Path:
                         for k_name in m.files
                         if k_name.startswith(key_prefix)
                     }
+
+    if need_backfill:
+        assert ref_train_idx is not None and ref_test_idx is not None
+        print(f"Backfilling test powerlaw_alpha and effective_rank from '{ab_sum['features_dir']}'...")
+        hparams = ab_sum["hyperparameters"]
+        geometry_all = _backfill_geometry_metrics(
+            features_dir=Path(ab_sum["features_dir"]),
+            train_idx=ref_train_idx,
+            test_idx=ref_test_idx,
+            reps=reps,
+            variants=variants,
+            num_layers=num_layers,
+            hparams=hparams,
+        )
+        for v in variants:
+            v_dir = ablation_dir / v
+            v_sum = variant_summaries[v]
+            v_sum["postprocess"]["test_anisotropy"] = {
+                rep: {tok: geometry_all[rep][v][tok]["anisotropy"].tolist() for tok in TOKEN_TYPES}
+                for rep in reps
+            }
+            v_sum["postprocess"]["test_powerlaw_alpha"] = {
+                rep: {tok: geometry_all[rep][v][tok]["powerlaw_alpha"].tolist() for tok in TOKEN_TYPES}
+                for rep in reps
+            }
+            v_sum["postprocess"]["test_effective_rank"] = {
+                rep: {tok: geometry_all[rep][v][tok]["effective_rank"].tolist() for tok in TOKEN_TYPES}
+                for rep in reps
+            }
+            tmp_v = v_dir / "summary.tmp.json"
+            with tmp_v.open("w", encoding="utf-8") as f:
+                json.dump(v_sum, f, indent=2, sort_keys=True)
+                f.write("\n")
+            os.replace(tmp_v, v_dir / "summary.json")
+
+        ab_sum["test_anisotropy"] = {
+            rep: {v: {tok: geometry_all[rep][v][tok]["anisotropy"].tolist() for tok in TOKEN_TYPES} for v in variants}
+            for rep in reps
+        }
+        ab_sum["test_powerlaw_alpha"] = {
+            rep: {
+                v: {tok: geometry_all[rep][v][tok]["powerlaw_alpha"].tolist() for tok in TOKEN_TYPES}
+                for v in variants
+            }
+            for rep in reps
+        }
+        ab_sum["test_effective_rank"] = {
+            rep: {
+                v: {tok: geometry_all[rep][v][tok]["effective_rank"].tolist() for tok in TOKEN_TYPES}
+                for v in variants
+            }
+            for rep in reps
+        }
+        tmp_ab = ablation_dir / "ablation_summary.tmp.json"
+        with tmp_ab.open("w", encoding="utf-8") as f:
+            json.dump(ab_sum, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp_ab, summary_path)
+
+        report_text = _format_ablation_report(
+            dataset_name=dataset_name,
+            model_name=model_name,
+            label_key=label_key,
+            reps=reps,
+            variants=variants,
+            geometry_all=geometry_all,
+            results_all=results_all,
+            ks=ks,
+            ret_ks=ret_ks,
+            shots=shots,
+            num_layers=num_layers,
+            abtt_k=int(hparams["abtt_k"]),
+            whitening_beta=float(hparams["whitening_beta"]),
+            whitening_eps=float(hparams["whitening_eps"]),
+            std_eps=float(hparams["std_eps"]),
+            pca_dim=int(hparams["pca_dim"]) if "pca_dim" in hparams else DEFAULT_PCA_DIM,
+        )
+        tmp_rep = ablation_dir / "ablation_report.tmp.txt"
+        tmp_rep.write_text(report_text, encoding="utf-8")
+        os.replace(tmp_rep, ablation_dir / "ablation_report.txt")
 
     comp_dir = ablation_dir / "comparison_plots"
     prefix_needed = len(reps) > 1
@@ -723,7 +944,7 @@ def replot_ablation_run(ablation_dir: Path) -> Path:
             rep=rep,
             prefix=prefix,
             variants=variants,
-            anisotropy_by_variant=anisotropy_all[rep],
+            geometry_by_variant=geometry_all[rep],
             results_by_variant=results_all[rep],
             ks=ks,
             ret_ks=ret_ks,
@@ -748,6 +969,7 @@ def run_ablation(
     whitening_beta: float = DEFAULT_WHITENING_BETA,
     whitening_eps: float = DEFAULT_WHITENING_EPS,
     std_eps: float = DEFAULT_STD_EPS,
+    pca_dim: int = DEFAULT_PCA_DIM,
     knn_ks: list[int] | None = None,
     knn_temperature: float = ed.DEFAULT_KNN_TEMPERATURE,
     retrieval_ks: list[int] | None = None,
@@ -866,9 +1088,12 @@ def run_ablation(
     results_all: dict[str, dict[str, dict[str, dict[str, np.ndarray]]]] = {
         rep: {v: {} for v in resolved_variants} for rep in reps
     }
-    anisotropy_all: dict[str, dict[str, dict[str, np.ndarray]]] = {
+    geometry_all: dict[str, dict[str, dict[str, dict[str, np.ndarray]]]] = {
         rep: {
-            v: {tok: np.empty(num_layers, dtype=np.float64) for tok in TOKEN_TYPES}
+            v: {
+                tok: {mk: np.empty(num_layers, dtype=np.float64) for mk in GEOMETRY_METRICS}
+                for tok in TOKEN_TYPES
+            }
             for v in resolved_variants
         }
         for rep in reps
@@ -1019,12 +1244,15 @@ def run_ablation(
                                 whitening_beta=whitening_beta,
                                 whitening_eps=whitening_eps,
                                 std_eps=std_eps,
+                                pca_dim=pca_dim,
                                 pre_standardize=False,
                             )
-                            anisotropy_all[rep][v][tok][layer_idx] = compute_exact_anisotropy(te_cos_np)
+                            gm = _compute_geometry_metrics(te_cos_np)
+                            for mk in GEOMETRY_METRICS:
+                                geometry_all[rep][v][tok][mk][layer_idx] = gm[mk]
                             cos_tok[tok] = (torch.from_numpy(tr_cos_np), torch.from_numpy(te_cos_np))
 
-                            if v in ("abtt", "soft_whitening"):
+                            if v in ("abtt", "soft_whitening", "pca_truncation", "pca_soft_whitening"):
                                 fit_tr_np, [va_np, te_fit_np] = fit_apply_single_token(
                                     arr_all[train_fit_idx],
                                     [arr_all[val_idx], arr_all[test_idx]],
@@ -1033,6 +1261,7 @@ def run_ablation(
                                     whitening_beta=whitening_beta,
                                     whitening_eps=whitening_eps,
                                     std_eps=std_eps,
+                                    pca_dim=pca_dim,
                                     pre_standardize=True,
                                 )
                                 full_tr_np, [te_full_np] = fit_apply_single_token(
@@ -1043,6 +1272,7 @@ def run_ablation(
                                     whitening_beta=whitening_beta,
                                     whitening_eps=whitening_eps,
                                     std_eps=std_eps,
+                                    pca_dim=pca_dim,
                                     pre_standardize=True,
                                 )
                                 trained_fit_tok[tok] = (
@@ -1055,6 +1285,7 @@ def run_ablation(
                                     torch.from_numpy(te_full_np),
                                 )
 
+                        eff_embed_dim = int(cos_tok["cls"][0].shape[1])
                         for img_rep in ed.IMAGE_REP_NAMES:
                             res_v = results_all[rep][v][img_rep]
                             x_tr_cos, x_te_cos = _combine_split_tuple(
@@ -1067,7 +1298,7 @@ def run_ablation(
                                 x_test=x_te_cos,
                                 y_test=y_test,
                                 image_rep=img_rep,
-                                embed_dim=embed_dim,
+                                embed_dim=eff_embed_dim,
                                 num_classes=num_classes,
                                 rare_class_indices=rare_class_indices,
                                 knn_ks=ks,
@@ -1092,7 +1323,7 @@ def run_ablation(
                                 x_test=x_te_cos,
                                 y_test=y_test,
                                 image_rep=img_rep,
-                                embed_dim=embed_dim,
+                                embed_dim=eff_embed_dim,
                                 num_classes=num_classes,
                                 rare_class_indices=rare_class_indices,
                                 shots=shots,
@@ -1113,7 +1344,7 @@ def run_ablation(
                                 res_v[f"fewshot_{k_shot}_tail_f1_mean"][layer_idx] = float(fm["tail_f1_mean"])
                                 res_v[f"fewshot_{k_shot}_tail_f1_std"][layer_idx] = float(fm["tail_f1_std"])
 
-                            if v in ("abtt", "soft_whitening"):
+                            if v in ("abtt", "soft_whitening", "pca_truncation", "pca_soft_whitening"):
                                 x_fit_p, x_va_p, x_te_fit_p = _combine_split_tuple(
                                     trained_fit_tok["cls"], trained_fit_tok["patch_mean"], img_rep=img_rep
                                 )
@@ -1262,6 +1493,7 @@ def run_ablation(
                     "whitening_beta": whitening_beta,
                     "whitening_eps": whitening_eps,
                     "std_eps": std_eps,
+                    "pca_dim": pca_dim,
                     "cosine_path_transform": v,
                     "trained_probe_path_transform": (
                         "z_score"
@@ -1269,7 +1501,15 @@ def run_ablation(
                         else f"z_score_then_{v}"
                     ),
                     "test_anisotropy": {
-                        rep: {tok: anisotropy_all[rep][v][tok].tolist() for tok in TOKEN_TYPES}
+                        rep: {tok: geometry_all[rep][v][tok]["anisotropy"].tolist() for tok in TOKEN_TYPES}
+                        for rep in reps
+                    },
+                    "test_powerlaw_alpha": {
+                        rep: {tok: geometry_all[rep][v][tok]["powerlaw_alpha"].tolist() for tok in TOKEN_TYPES}
+                        for rep in reps
+                    },
+                    "test_effective_rank": {
+                        rep: {tok: geometry_all[rep][v][tok]["effective_rank"].tolist() for tok in TOKEN_TYPES}
                         for rep in reps
                     },
                 },
@@ -1302,7 +1542,7 @@ def run_ablation(
                 rep=rep,
                 prefix=prefix,
                 variants=resolved_variants,
-                anisotropy_by_variant=anisotropy_all[rep],
+                geometry_by_variant=geometry_all[rep],
                 results_by_variant=results_all[rep],
                 ks=ks,
                 ret_ks=ret_ks,
@@ -1317,7 +1557,7 @@ def run_ablation(
             label_key=resolved_label_key,
             reps=reps,
             variants=resolved_variants,
-            anisotropy_all=anisotropy_all,
+            geometry_all=geometry_all,
             results_all=results_all,
             ks=ks,
             ret_ks=ret_ks,
@@ -1327,6 +1567,7 @@ def run_ablation(
             whitening_beta=whitening_beta,
             whitening_eps=whitening_eps,
             std_eps=std_eps,
+            pca_dim=pca_dim,
         )
         tmp_ab_report.write_text(report_text, encoding="utf-8")
 
@@ -1357,12 +1598,27 @@ def run_ablation(
                 "whitening_beta": whitening_beta,
                 "whitening_eps": whitening_eps,
                 "std_eps": std_eps,
+                "pca_dim": pca_dim,
             },
             "seed": seed,
             "created_at_utc": created_utc,
             "test_anisotropy": {
                 rep: {
-                    v: {tok: anisotropy_all[rep][v][tok].tolist() for tok in TOKEN_TYPES}
+                    v: {tok: geometry_all[rep][v][tok]["anisotropy"].tolist() for tok in TOKEN_TYPES}
+                    for v in resolved_variants
+                }
+                for rep in reps
+            },
+            "test_powerlaw_alpha": {
+                rep: {
+                    v: {tok: geometry_all[rep][v][tok]["powerlaw_alpha"].tolist() for tok in TOKEN_TYPES}
+                    for v in resolved_variants
+                }
+                for rep in reps
+            },
+            "test_effective_rank": {
+                rep: {
+                    v: {tok: geometry_all[rep][v][tok]["effective_rank"].tolist() for tok in TOKEN_TYPES}
                     for v in resolved_variants
                 }
                 for rep in reps
@@ -1392,7 +1648,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Run individual training-free anisotropy post-processing ablations "
-            "(raw, centering, abtt, standardization, soft_whitening) across downstream tasks."
+            "(raw, centering, abtt, standardization, soft_whitening, pca_truncation, pca_soft_whitening) across downstream tasks."
         )
     )
     parser.add_argument("--features-dir", type=Path, default=None, help="Extracted feature directory.")
@@ -1439,12 +1695,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         nargs="+",
         choices=ABLATION_VARIANTS,
         default=list(ABLATION_VARIANTS),
-        help="Post-processing variants to evaluate (default: raw centering abtt standardization soft_whitening).",
+        help=(
+            "Post-processing variants to evaluate (default: raw centering abtt standardization "
+            "soft_whitening pca_truncation pca_soft_whitening)."
+        ),
     )
     parser.add_argument("--abtt-k", type=int, default=DEFAULT_ABTT_K, help=f"Top PCs removed in ABTT (default: {DEFAULT_ABTT_K}).")
     parser.add_argument("--whitening-beta", type=float, default=DEFAULT_WHITENING_BETA, help=f"Soft whitening power beta (default: {DEFAULT_WHITENING_BETA}).")
     parser.add_argument("--whitening-eps", type=float, default=DEFAULT_WHITENING_EPS, help=f"Soft whitening epsilon (default: {DEFAULT_WHITENING_EPS}).")
     parser.add_argument("--std-eps", type=float, default=DEFAULT_STD_EPS, help=f"Minimum std floor before fallback 1.0 (default: {DEFAULT_STD_EPS}).")
+    parser.add_argument("--pca-dim", type=int, default=DEFAULT_PCA_DIM, help=f"Retained PCs for pca_truncation and pca_soft_whitening (default: {DEFAULT_PCA_DIM}).")
     parser.add_argument("--knn-ks", nargs="+", type=int, default=list(ed.DEFAULT_KNN_KS), help="k-NN classifier k values (default: 1 20).")
     parser.add_argument("--knn-temperature", type=float, default=ed.DEFAULT_KNN_TEMPERATURE, help="Weighted k-NN softmax temperature.")
     parser.add_argument("--retrieval-ks", nargs="+", type=int, default=list(ed.DEFAULT_RETRIEVAL_KS), help="k-NN retrieval k values (default: 1 5 10 20).")
@@ -1489,6 +1749,7 @@ def main() -> None:
         whitening_beta=args.whitening_beta,
         whitening_eps=args.whitening_eps,
         std_eps=args.std_eps,
+        pca_dim=args.pca_dim,
         knn_ks=args.knn_ks,
         knn_temperature=args.knn_temperature,
         retrieval_ks=args.retrieval_ks,
