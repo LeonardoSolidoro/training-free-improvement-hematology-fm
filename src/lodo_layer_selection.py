@@ -20,6 +20,7 @@ from scipy.stats import rankdata, spearmanr
 
 REPRESENTATION_NAMES: tuple[str, str, str] = ("attn", "ffn", "block")
 TOKEN_TYPES: tuple[str, str] = ("cls", "patch_mean")
+ALL_TOKEN_TYPES: tuple[str, str, str] = ("cls", "patch_mean", "reg")
 SCORE_TYPES: tuple[str, str, str, str] = ("accuracy", "weighted_f1", "tail_f1", "retrieval")
 LAYER_RANGES: tuple[str, str] = ("second_half", "full")
 
@@ -32,6 +33,7 @@ SCORE_TYPE_LABELS: dict[str, str] = {
 TOKEN_LABELS: dict[str, str] = {
     "cls": "CLS",
     "patch_mean": "Mean Patch",
+    "reg": "REG",
 }
 
 
@@ -47,6 +49,7 @@ def _pair_dataset_runs(
     analysis_dirs: list[Path],
     downstream_dirs: list[Path],
     representations: list[str],
+    token_types: list[str] | tuple[str, ...] = TOKEN_TYPES,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Match analysis and downstream folders by dataset_name and validate schema consistency."""
     if len(analysis_dirs) < 2:
@@ -108,7 +111,7 @@ def _pair_dataset_runs(
 
         a_toks = set(str(t) for t in asum["token_types"])
         d_toks = set(str(t) for t in dsum["image_representations"])
-        for tok in TOKEN_TYPES:
+        for tok in token_types:
             if tok not in a_toks or tok not in d_toks:
                 raise KeyError(f"Token '{tok}' missing for dataset '{ds_name}'.")
 
@@ -155,7 +158,8 @@ def _extract_candidate_metrics(
     """Extract label-free candidate metrics for one (dataset, rep, tok)."""
     specs: list[tuple[str, str, str, bool]] = []
     if include_monotonic:
-        norm_tok = "cls" if tok == "cls" else "patch"
+        norm_tok_map = {"cls": "cls", "patch_mean": "patch", "reg": "reg"}
+        norm_tok = norm_tok_map[tok]
         specs.append(("norm_mean", "Norm Mean", f"{rep}_norm_{norm_tok}_mean", False))
 
     specs.extend(
@@ -860,6 +864,7 @@ def run_lodo(
     layer_range: str = "second_half",
     include_monotonic: bool = False,
     overwrite: bool = False,
+    ttr: bool = False,
 ) -> Path:
     """Run LODO validation across datasets and save report.txt, summary.json, lodo_results.npz, and plots."""
     if layer_range not in LAYER_RANGES:
@@ -869,8 +874,9 @@ def run_lodo(
     for rep in reps:
         if rep not in REPRESENTATION_NAMES:
             raise ValueError(f"Unsupported representation '{rep}'. Expected one of {REPRESENTATION_NAMES}.")
+    toks = list(ALL_TOKEN_TYPES) if ttr else list(TOKEN_TYPES)
 
-    paired, cfg = _pair_dataset_runs(analysis_dirs, downstream_dirs, reps)
+    paired, cfg = _pair_dataset_runs(analysis_dirs, downstream_dirs, reps, toks)
     dataset_names = [entry["dataset_name"] for entry in paired]
     num_layers = int(cfg["num_layers"])
     model_name = str(cfg["model_name"])
@@ -905,15 +911,16 @@ def run_lodo(
 
     print(
         f"Running {len(dataset_names)}-fold LODO ({dataset_names}) for '{model_name}' "
-        f"[label_keys={label_key_summary}, reps={reps}, layer_range={layer_range}, "
-        f"include_monotonic={include_monotonic}] -> '{output_dir}'"
+        f"[label_keys={label_key_summary}, reps={reps}, tokens={toks}, ttr={ttr}, "
+        f"layer_range={layer_range}, include_monotonic={include_monotonic}] -> '{output_dir}'"
     )
 
     npz_payload: dict[str, np.ndarray] = {}
     summary_results: dict[str, Any] = {}
     report_sections: list[str] = [
         f"LODO Layer Selection Report | model={model_name} | label_keys={label_key_summary} | "
-        f"datasets={dataset_names} | layer_range={layer_range} | include_monotonic={include_monotonic}\n"
+        f"datasets={dataset_names} | tokens={toks} | ttr={ttr} | "
+        f"layer_range={layer_range} | include_monotonic={include_monotonic}\n"
     ]
 
     try:
@@ -930,7 +937,7 @@ def run_lodo(
                 rep_prefix = f"{rep}_" if prefix_needed else ""
                 summary_results[rep] = {}
 
-                for tok in TOKEN_TYPES:
+                for tok in toks:
                     summary_results[rep][tok] = {}
                     metric_keys: list[str] = []
                     metric_labels: list[str] = []
@@ -1132,7 +1139,8 @@ def run_lodo(
             "layer_range": layer_range,
             "include_monotonic": include_monotonic,
             "representations": reps,
-            "token_types": list(TOKEN_TYPES),
+            "token_types": toks,
+            "ttr": bool(ttr),
             "score_types": list(SCORE_TYPES),
             "created_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
             "results": summary_results,
@@ -1204,6 +1212,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Include monotonic final-layer metrics (Norm Mean, CKA Final, Mutual k-NN Final).",
     )
     parser.add_argument(
+        "--ttr",
+        action="store_true",
+        help="Enable Test-Time Register mode: require 'reg' in analysis and downstream runs and include it in LODO evaluation and plots.",
+    )
+    parser.add_argument(
         "--overwrite",
         action="store_true",
         help="Overwrite existing LODO outputs if present.",
@@ -1222,6 +1235,7 @@ def main() -> None:
         layer_range=args.layer_range,
         include_monotonic=args.include_monotonic,
         overwrite=args.overwrite,
+        ttr=args.ttr,
     )
 
 

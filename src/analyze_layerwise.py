@@ -24,6 +24,8 @@ import torch.nn.functional as F
 DEFAULT_OUTPUT_ROOT = Path("/p/project1/hai_1421/solidoro1/results/runs")
 REPRESENTATION_NAMES: tuple[str, str, str] = ("attn", "ffn", "block")
 TOKEN_TYPES: tuple[str, str] = ("cls", "patch_mean")
+TTR_TOKEN_TYPE: str = "reg"
+ALL_TOKEN_TYPES: tuple[str, str, str] = ("cls", "patch_mean", "reg")
 METRIC_NORMS: tuple[str, str] = ("l2", "layernorm")
 
 DEFAULT_KNN_KS: tuple[int, int] = (2, 20)
@@ -48,6 +50,22 @@ REP_LABELS: dict[str, str] = {
 TOKEN_LABELS: dict[str, str] = {
     "cls": "CLS Token",
     "patch_mean": "Mean Patch Token",
+    "reg": "REG Token",
+}
+TOKEN_COLORS: dict[str, str] = {
+    "cls": "#1f77b4",
+    "patch_mean": "#ff7f0e",
+    "reg": "#6a3d9a",
+}
+TOKEN_LINESTYLES: dict[str, str] = {
+    "cls": "-",
+    "patch_mean": "--",
+    "reg": ":",
+}
+TOKEN_MARKERS: dict[str, str] = {
+    "cls": "o",
+    "patch_mean": "s",
+    "reg": "^",
 }
 NORM_QUANTILE_LEVELS: tuple[float, ...] = (0.01, 0.05, 0.25, 0.50, 0.75, 0.95, 0.99)
 COS_QUANTILE_LEVELS: tuple[float, ...] = (0.05, 0.25, 0.50, 0.75, 0.95)
@@ -120,9 +138,13 @@ def _validate_feature_files(
     manifest: dict[str, Any],
     representations: list[str],
     token_types: list[str],
+    ttr: bool = False,
 ) -> None:
     """Verify all required .npy files exist and match manifest shapes."""
     required_arrays: list[str] = ["cls_to_patch_attn"]
+    if ttr:
+        required_arrays.append("cls_to_reg_attn")
+
     for rep in representations:
         required_arrays.extend(
             [
@@ -131,12 +153,16 @@ def _validate_feature_files(
                 f"cls_patch_cosine_{rep}",
             ]
         )
+        if ttr:
+            required_arrays.extend([f"reg_{rep}", f"reg_norm_{rep}"])
         for tok in token_types:
             required_arrays.append(f"{tok}_{rep}")
         # CLS-to-Mean-Patch CKA always requires both cls_{rep} and patch_mean_{rep}
         for tok in TOKEN_TYPES:
             if f"{tok}_{rep}" not in required_arrays:
                 required_arrays.append(f"{tok}_{rep}")
+        if ttr and f"cls_{rep}" not in required_arrays:
+            required_arrays.append(f"cls_{rep}")
 
     arrays_meta = manifest["arrays"]
     for name in required_arrays:
@@ -150,20 +176,63 @@ def _validate_feature_files(
         try:
             if arr.shape != expected_shape:
                 raise ValueError(f"Array '{npy_path}' has shape {arr.shape}, expected {expected_shape}.")
+            if name == "cls_to_reg_attn" and (arr.ndim != 4 or arr.shape[3] != 1):
+                raise ValueError(
+                    f"Expected cls_to_reg_attn shape (N, L, H, 1) in '{npy_path}', got {arr.shape}."
+                )
+            if name.startswith("reg_norm_") and (arr.ndim != 3 or arr.shape[2] != 1):
+                raise ValueError(
+                    f"Expected reg_norm shape (N, L, 1) in '{npy_path}', got {arr.shape}."
+                )
+            if name.startswith("reg_") and not name.startswith("reg_norm_") and (arr.ndim != 4 or arr.shape[2] != 1):
+                raise ValueError(
+                    f"Expected reg token shape (N, L, 1, D) in '{npy_path}', got {arr.shape}."
+                )
         finally:
             del arr
+
+
+def compute_patch_img_max_mean(
+    patch_norm_path: Path,
+    num_layers: int,
+) -> np.ndarray:
+    """Compute the across-image mean of per-image maximum patch token L2 norms per layer."""
+    if not patch_norm_path.is_file():
+        raise FileNotFoundError(f"Missing patch norm file: '{patch_norm_path}'")
+
+    patch_mm = np.load(patch_norm_path, mmap_mode="r")
+    try:
+        # patch_mm shape: (N, L, P)
+        if patch_mm.ndim != 3 or patch_mm.shape[1] != num_layers:
+            raise ValueError(
+                f"Expected patch_mm shape (N, {num_layers}, P) in '{patch_norm_path}', got {patch_mm.shape}"
+            )
+        out = np.empty(num_layers, dtype=np.float64)
+        for layer_idx in range(num_layers):
+            # p_mat shape: (N, P)
+            p_mat = np.asarray(patch_mm[:, layer_idx, :], dtype=np.float64)
+            out[layer_idx] = float(p_mat.max(axis=1).mean())
+        return out
+    finally:
+        del patch_mm
 
 
 def compute_norm_quantiles(
     cls_norm_path: Path,
     patch_norm_path: Path,
     num_layers: int,
+    reg_norm_path: Path | None = None,
 ) -> dict[str, np.ndarray]:
-    """Compute per-layer norm quantiles, min/max, mean, and std for CLS and patch tokens."""
+    """Compute per-layer norm quantiles, min/max, mean, std, and mean per-image patch max."""
     cls_mm = np.load(cls_norm_path, mmap_mode="r")
     patch_mm = np.load(patch_norm_path, mmap_mode="r")
+    reg_mm = np.load(reg_norm_path, mmap_mode="r") if reg_norm_path is not None else None
     try:
-        # cls_mm shape: (N, L), patch_mm shape: (N, L, P)
+        # cls_mm shape: (N, L), patch_mm shape: (N, L, P), reg_mm shape: (N, L, 1)
+        if reg_mm is not None and (reg_mm.ndim != 3 or reg_mm.shape[2] != 1):
+            raise ValueError(
+                f"Expected reg_norm shape (N, {num_layers}, 1) in '{reg_norm_path}', got {reg_mm.shape}."
+            )
         n_q = len(NORM_QUANTILE_LEVELS)
         cls_q = np.empty((num_layers, n_q), dtype=np.float64)
         patch_q = np.empty((num_layers, n_q), dtype=np.float64)
@@ -175,10 +244,21 @@ def compute_norm_quantiles(
         patch_std = np.empty(num_layers, dtype=np.float64)
         patch_min = np.empty(num_layers, dtype=np.float64)
         patch_max = np.empty(num_layers, dtype=np.float64)
+        patch_img_max_mean = np.empty(num_layers, dtype=np.float64)
+
+        if reg_mm is not None:
+            reg_q = np.empty((num_layers, n_q), dtype=np.float64)
+            reg_mean = np.empty(num_layers, dtype=np.float64)
+            reg_std = np.empty(num_layers, dtype=np.float64)
+            reg_min = np.empty(num_layers, dtype=np.float64)
+            reg_max = np.empty(num_layers, dtype=np.float64)
 
         for layer_idx in range(num_layers):
             c_vals = np.asarray(cls_mm[:, layer_idx], dtype=np.float64)
-            p_vals = np.asarray(patch_mm[:, layer_idx, :], dtype=np.float64).ravel()
+            # p_mat shape: (N, P)
+            p_mat = np.asarray(patch_mm[:, layer_idx, :], dtype=np.float64)
+            patch_img_max_mean[layer_idx] = float(p_mat.max(axis=1).mean())
+            p_vals = p_mat.ravel()
 
             cls_q[layer_idx] = np.quantile(c_vals, NORM_QUANTILE_LEVELS)
             cls_mean[layer_idx] = float(c_vals.mean())
@@ -192,7 +272,16 @@ def compute_norm_quantiles(
             patch_min[layer_idx] = float(p_vals.min())
             patch_max[layer_idx] = float(p_vals.max())
 
-        return {
+            if reg_mm is not None:
+                # r_vals shape: (N,)
+                r_vals = np.asarray(reg_mm[:, layer_idx, 0], dtype=np.float64)
+                reg_q[layer_idx] = np.quantile(r_vals, NORM_QUANTILE_LEVELS)
+                reg_mean[layer_idx] = float(r_vals.mean())
+                reg_std[layer_idx] = float(r_vals.std())
+                reg_min[layer_idx] = float(r_vals.min())
+                reg_max[layer_idx] = float(r_vals.max())
+
+        result: dict[str, np.ndarray] = {
             "cls_quantiles": cls_q,
             "cls_mean": cls_mean,
             "cls_std": cls_std,
@@ -203,10 +292,20 @@ def compute_norm_quantiles(
             "patch_std": patch_std,
             "patch_min": patch_min,
             "patch_max": patch_max,
+            "patch_img_max_mean": patch_img_max_mean,
         }
+        if reg_mm is not None:
+            result["reg_quantiles"] = reg_q
+            result["reg_mean"] = reg_mean
+            result["reg_std"] = reg_std
+            result["reg_min"] = reg_min
+            result["reg_max"] = reg_max
+        return result
     finally:
         del cls_mm
         del patch_mm
+        if reg_mm is not None:
+            del reg_mm
 
 
 def fit_powerlaw_from_eigvals(
@@ -406,9 +505,22 @@ def compute_twonn_intrinsic_dim(
     return float(np.dot(lx, ly) / denom)
 
 
+def _load_token_layer(mm: np.ndarray, layer_idx: int, dtype: Any) -> np.ndarray:
+    """Load one layer (N, D) from a 3D (N, L, D) or 4D (N, L, 1, D) token memmap."""
+    if mm.ndim == 3:
+        return np.asarray(mm[:, layer_idx, :], dtype=dtype)
+    if mm.ndim == 4:
+        if mm.shape[2] != 1:
+            raise ValueError(
+                f"Expected single register token axis (shape[2]==1) for 4D token array, got shape {mm.shape}."
+            )
+        return np.asarray(mm[:, layer_idx, 0, :], dtype=dtype)
+    raise ValueError(f"Expected 3D or 4D token array, got shape {mm.shape}.")
+
+
 def _centered_layer_f64(mm: np.ndarray, layer_idx: int, device: torch.device) -> torch.Tensor:
     """Load one layer (N, D) from a memmap, center it, and return float64 tensor on device."""
-    arr = np.asarray(mm[:, layer_idx, :], dtype=np.float64)
+    arr = _load_token_layer(mm, layer_idx, np.float64)
     arr = arr - arr.mean(axis=0, keepdims=True)
     return torch.from_numpy(arr).to(device=device, dtype=torch.float64)
 
@@ -457,6 +569,34 @@ def compute_linear_cka_matrix(
         del mm
 
 
+def compute_token_pair_cka(
+    path_a: Path,
+    path_b: Path,
+    num_layers: int,
+    device: torch.device,
+) -> np.ndarray:
+    """Compute exact Linear CKA between two token arrays (3D or 4D) at every layer."""
+    mm_a = np.load(path_a, mmap_mode="r")
+    mm_b = np.load(path_b, mmap_mode="r")
+    try:
+        scores = np.empty(num_layers, dtype=np.float64)
+        with torch.no_grad():
+            for idx in range(num_layers):
+                xa = _centered_layer_f64(mm_a, idx, device)
+                xb = _centered_layer_f64(mm_b, idx, device)
+                norm_a = float(torch.linalg.matrix_norm(xa.T @ xa, ord="fro").item())
+                norm_b = float(torch.linalg.matrix_norm(xb.T @ xb, ord="fro").item())
+                if norm_a <= 0.0 or norm_b <= 0.0:
+                    scores[idx] = 0.0
+                else:
+                    cross = xb.T @ xa
+                    scores[idx] = float(torch.sum(cross * cross).item()) / (norm_a * norm_b)
+        return scores
+    finally:
+        del mm_a
+        del mm_b
+
+
 def compute_cls_to_mean_patch_cka(
     cls_path: Path,
     patch_mean_path: Path,
@@ -464,25 +604,7 @@ def compute_cls_to_mean_patch_cka(
     device: torch.device,
 ) -> np.ndarray:
     """Compute exact Linear CKA between CLS and mean patch tokens at every layer."""
-    cls_mm = np.load(cls_path, mmap_mode="r")
-    patch_mm = np.load(patch_mean_path, mmap_mode="r")
-    try:
-        scores = np.empty(num_layers, dtype=np.float64)
-        with torch.no_grad():
-            for idx in range(num_layers):
-                xc = _centered_layer_f64(cls_mm, idx, device)
-                xp = _centered_layer_f64(patch_mm, idx, device)
-                norm_c = float(torch.linalg.matrix_norm(xc.T @ xc, ord="fro").item())
-                norm_p = float(torch.linalg.matrix_norm(xp.T @ xp, ord="fro").item())
-                if norm_c <= 0.0 or norm_p <= 0.0:
-                    scores[idx] = 0.0
-                else:
-                    cross = xp.T @ xc
-                    scores[idx] = float(torch.sum(cross * cross).item()) / (norm_c * norm_p)
-        return scores
-    finally:
-        del cls_mm
-        del patch_mm
+    return compute_token_pair_cka(cls_path, patch_mean_path, num_layers=num_layers, device=device)
 
 
 def compute_mutual_knn_overlaps(
@@ -511,7 +633,7 @@ def compute_mutual_knn_overlaps(
         neighbors_all = np.empty((num_layers, n_samples, max_k), dtype=np.int32)
         with torch.no_grad():
             for layer_idx in range(num_layers):
-                raw_x = np.array(mm[:, layer_idx, :], dtype=np.float32, copy=True)
+                raw_x = np.array(_load_token_layer(mm, layer_idx, np.float32), copy=True)
                 x_dev = torch.from_numpy(raw_x).to(device=device, dtype=torch.float32)
                 normed = normalize_for_metric(x_dev, metric_norm)
                 cos_vecs = F.normalize(normed, p=2, dim=-1, eps=1e-12)
@@ -654,6 +776,90 @@ def compute_attention_stats(
         del mm
 
 
+def compute_cls_reg_cosine_stats(
+    cls_path: Path,
+    reg_path: Path,
+    num_layers: int,
+) -> dict[str, np.ndarray]:
+    """Compute per-layer CLS-vs-REG cosine similarity summary statistics (mean, std, quantiles)."""
+    cls_mm = np.load(cls_path, mmap_mode="r")
+    reg_mm = np.load(reg_path, mmap_mode="r")
+    try:
+        n_q = len(COS_QUANTILE_LEVELS)
+        means = np.empty(num_layers, dtype=np.float64)
+        stds = np.empty(num_layers, dtype=np.float64)
+        quantiles = np.empty((num_layers, n_q), dtype=np.float64)
+
+        for layer_idx in range(num_layers):
+            # c_mat, r_mat shapes: (N, D)
+            c_mat = _load_token_layer(cls_mm, layer_idx, np.float64)
+            r_mat = _load_token_layer(reg_mm, layer_idx, np.float64)
+            c_unit = c_mat / np.maximum(np.linalg.norm(c_mat, axis=-1, keepdims=True), 1e-12)
+            r_unit = r_mat / np.maximum(np.linalg.norm(r_mat, axis=-1, keepdims=True), 1e-12)
+            # cos_vals shape: (N,)
+            cos_vals = np.sum(c_unit * r_unit, axis=-1)
+            means[layer_idx] = float(cos_vals.mean())
+            stds[layer_idx] = float(cos_vals.std())
+            quantiles[layer_idx] = np.quantile(cos_vals, COS_QUANTILE_LEVELS)
+
+        return {
+            "mean": means,
+            "std": stds,
+            "quantiles": quantiles,
+        }
+    finally:
+        del cls_mm
+        del reg_mm
+
+
+def compute_cls_reg_attention_stats(
+    attn_reg_path: Path,
+    num_layers: int,
+    num_heads: int,
+    chunk_size: int,
+) -> dict[str, np.ndarray]:
+    """Stream cls_to_reg_attn.npy (N, L, H, 1) to compute mean/std CLS->REG attention per layer and head."""
+    mm = np.load(attn_reg_path, mmap_mode="r")
+    try:
+        # mm shape: (N, L, H, 1)
+        if mm.ndim != 4 or mm.shape[1] != num_layers or mm.shape[2] != num_heads or mm.shape[3] != 1:
+            raise ValueError(
+                f"Expected shape (N, {num_layers}, {num_heads}, 1) in '{attn_reg_path}', got {mm.shape}."
+            )
+        n_samples = int(mm.shape[0])
+        sum_lh = np.zeros((num_layers, num_heads), dtype=np.float64)
+        sq_sum_lh = np.zeros((num_layers, num_heads), dtype=np.float64)
+        sum_l = np.zeros(num_layers, dtype=np.float64)
+        sq_sum_l = np.zeros(num_layers, dtype=np.float64)
+
+        for start in range(0, n_samples, chunk_size):
+            end = min(start + chunk_size, n_samples)
+            # chunk shape: (B, L, H)
+            chunk = np.asarray(mm[start:end, :, :, 0], dtype=np.float64)
+            sum_lh += chunk.sum(axis=0)
+            sq_sum_lh += np.square(chunk).sum(axis=0)
+            sum_l += chunk.sum(axis=(0, 2))
+            sq_sum_l += np.square(chunk).sum(axis=(0, 2))
+
+        mean_lh = sum_lh / float(n_samples)
+        std_lh = np.sqrt(np.maximum(sq_sum_lh / float(n_samples) - np.square(mean_lh), 0.0))
+
+        denom_lh = float(n_samples * num_heads)
+        mean_l = sum_l / denom_lh
+        std_l = np.sqrt(np.maximum(sq_sum_l / denom_lh - np.square(mean_l), 0.0))
+        max_head_l = mean_lh.max(axis=1)
+
+        return {
+            "mean_l": mean_l,
+            "std_l": std_l,
+            "max_head_l": max_head_l,
+            "mean_lh": mean_lh,
+            "std_lh": std_lh,
+        }
+    finally:
+        del mm
+
+
 # ---------------------------------------------------------------------------
 # Plotting Helpers
 # ---------------------------------------------------------------------------
@@ -699,8 +905,10 @@ def _plot_token_norms_candle(
     title_prefix: str,
 ) -> None:
     n_rows = len(representations)
+    has_reg = all("reg_quantiles" in norm_results[rep] for rep in representations)
+    n_cols = 3 if has_reg else 2
     layers = np.arange(1, num_layers + 1)
-    fig, axes = plt.subplots(n_rows, 2, figsize=(13, 3.6 * n_rows), squeeze=False, sharex=True)
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(6.3 * n_cols, 3.6 * n_rows), squeeze=False, sharex=True)
 
     for row_idx, rep in enumerate(representations):
         stats = norm_results[rep]
@@ -730,14 +938,43 @@ def _plot_token_norms_candle(
             stats["patch_mean"],
             color,
         )
+        ax_patch.plot(
+            layers,
+            stats["patch_img_max_mean"],
+            color="#6a3d9a",
+            linestyle="-",
+            marker="^",
+            markersize=4.2,
+            linewidth=1.7,
+            zorder=5,
+            label="Mean of per-image max",
+        )
         ax_patch.set_title(f"{REP_LABELS[rep]} — Patch Token Norms (all patches)")
         ax_patch.set_ylabel("L2 Norm (raw)")
         ax_patch.grid(alpha=0.25)
 
+        if has_reg:
+            ax_reg = axes[row_idx, 2]
+            _draw_candle_series(
+                ax_reg,
+                layers,
+                stats["reg_quantiles"],
+                stats["reg_min"],
+                stats["reg_max"],
+                stats["reg_mean"],
+                color,
+            )
+            ax_reg.set_title(f"{REP_LABELS[rep]} — REG Token Norms")
+            ax_reg.set_ylabel("L2 Norm (raw)")
+            ax_reg.grid(alpha=0.25)
+
         if row_idx == 0:
             ax_cls.legend(loc="upper left", fontsize=8)
+            ax_patch.legend(loc="upper left", fontsize=8)
+            if has_reg:
+                axes[row_idx, 2].legend(loc="upper left", fontsize=8)
 
-    for col in range(2):
+    for col in range(n_cols):
         axes[-1, col].set_xlabel("Layer")
         axes[-1, col].set_xticks(layers if num_layers <= 16 else layers[::2])
 
@@ -813,20 +1050,24 @@ def _plot_covariance_spectrum_and_powerlaw(
         ax_alpha = axes[row_idx, 0]
         ax_r2 = axes[row_idx, 1]
         for tok in token_types:
-            ls = "-" if tok == "cls" else "--"
+            ls = TOKEN_LINESTYLES[tok]
+            mk = TOKEN_MARKERS[tok]
+            tok_color = TOKEN_COLORS[tok]
             ax_alpha.plot(
                 layers,
                 geom[rep][tok]["powerlaw_alpha"],
+                color=tok_color,
                 linestyle=ls,
-                marker="o",
+                marker=mk,
                 markersize=3.5,
                 label=f"{TOKEN_LABELS[tok]} α̂",
             )
             ax_r2.plot(
                 layers,
                 geom[rep][tok]["powerlaw_r2"],
+                color=tok_color,
                 linestyle=ls,
-                marker="s",
+                marker=mk,
                 markersize=3.0,
                 label=f"{TOKEN_LABELS[tok]} R²",
             )
@@ -928,21 +1169,25 @@ def _plot_similarity_grid(
         ax_adj = axes[row_idx, -2]
         ax_final = axes[row_idx, -1]
         for tok in token_types:
-            ls = "-" if tok == "cls" else "--"
+            ls = TOKEN_LINESTYLES[tok]
+            mk = TOKEN_MARKERS[tok]
+            tok_color = TOKEN_COLORS[tok]
             data = sim_results[rep][tok]
             ax_adj.plot(
                 adj_layers,
                 data["adjacent"],
+                color=tok_color,
                 linestyle=ls,
-                marker="o",
+                marker=mk,
                 markersize=3.5,
                 label=f"{TOKEN_LABELS[tok]} (l, l-1)",
             )
             ax_final.plot(
                 layers,
                 data["to_final"],
+                color=tok_color,
                 linestyle=ls,
-                marker="s",
+                marker=mk,
                 markersize=3.0,
                 label=f"{TOKEN_LABELS[tok]} (l, {num_layers})",
             )
@@ -994,6 +1239,79 @@ def _plot_cls_to_mean_patch_cka(
     ax.set_xticks(layers if num_layers <= 16 else layers[::2])
     ax.grid(alpha=0.25)
     ax.legend()
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+def _plot_cls_to_reg_cka(
+    out_path: Path,
+    cls_reg_cka: dict[str, np.ndarray],
+    representations: list[str],
+    num_layers: int,
+    title_prefix: str,
+) -> None:
+    layers = np.arange(1, num_layers + 1)
+    fig, ax = plt.subplots(figsize=(8.5, 4.8))
+    for rep in representations:
+        ax.plot(
+            layers,
+            cls_reg_cka[rep],
+            marker="o",
+            markersize=4.5,
+            color=REP_COLORS[rep],
+            label=REP_LABELS[rep],
+        )
+    ax.set_title(f"{title_prefix}: Linear CKA Between CLS and REG Tokens")
+    ax.set_xlabel("Layer")
+    ax.set_ylabel("Linear CKA(CLS_l, REG_l)")
+    ax.set_ylim(-0.02, 1.04)
+    ax.set_xticks(layers if num_layers <= 16 else layers[::2])
+    ax.grid(alpha=0.25)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
+def _plot_cls_reg_cosine_curves(
+    out_path: Path,
+    cls_reg_cos_results: dict[str, dict[str, np.ndarray]],
+    representations: list[str],
+    num_layers: int,
+    title_prefix: str,
+) -> None:
+    layers = np.arange(1, num_layers + 1)
+    fig, axes = plt.subplots(1, 2, figsize=(13.0, 4.8), sharex=True)
+
+    for rep in representations:
+        stats = cls_reg_cos_results[rep]
+        color = REP_COLORS[rep]
+        mean = stats["mean"]
+        std = stats["std"]
+        q = stats["quantiles"]  # 5, 25, 50, 75, 95
+        axes[0].plot(layers, mean, marker="o", markersize=3.5, color=color, label=REP_LABELS[rep])
+        axes[0].fill_between(layers, mean - std, mean + std, color=color, alpha=0.18)
+
+        axes[1].plot(layers, q[:, 2], marker="o", markersize=3.5, color=color, label=f"{REP_LABELS[rep]} (median)")
+        axes[1].fill_between(layers, q[:, 1], q[:, 3], color=color, alpha=0.22)
+
+    axes[0].set_title("Mean ± Std (all samples)")
+    axes[0].set_xlabel("Layer")
+    axes[0].set_ylabel("Cosine Similarity")
+    axes[0].grid(alpha=0.25)
+    axes[0].legend(fontsize=8)
+
+    axes[1].set_title("Median & IQR (25th–75th pct)")
+    axes[1].set_xlabel("Layer")
+    axes[1].set_ylabel("Cosine Similarity")
+    axes[1].grid(alpha=0.25)
+    axes[1].legend(fontsize=8)
+
+    for ax in axes:
+        ax.set_xticks(layers if num_layers <= 16 else layers[::2])
+
+    fig.suptitle(f"{title_prefix}: Cosine Similarity Between CLS and REG Tokens", fontsize=13, y=0.995)
     fig.tight_layout()
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
@@ -1160,6 +1478,65 @@ def _plot_attention_entropy(
     plt.close(fig)
 
 
+def _plot_cls_reg_attention(
+    out_path: Path,
+    attn_reg_stats: dict[str, np.ndarray],
+    num_layers: int,
+    num_heads: int,
+    title_prefix: str,
+) -> None:
+    layers = np.arange(1, num_layers + 1)
+    mean_l = attn_reg_stats["mean_l"]
+    std_l = attn_reg_stats["std_l"]
+    max_head_l = attn_reg_stats["max_head_l"]
+    mean_lh = attn_reg_stats["mean_lh"]
+
+    fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.0))
+    ax_line, ax_heat = axes
+
+    ax_line.plot(layers, mean_l, marker="o", color="#6a3d9a", label="Mean across samples & heads")
+    ax_line.fill_between(
+        layers,
+        np.clip(mean_l - std_l, 0.0, 1.0),
+        np.clip(mean_l + std_l, 0.0, 1.0),
+        color="#6a3d9a",
+        alpha=0.2,
+    )
+    ax_line.plot(
+        layers,
+        max_head_l,
+        marker="^",
+        markersize=3.8,
+        linestyle="--",
+        color="#d62728",
+        label="Max head mean",
+    )
+    ax_line.set_title("Layer-wise CLS→REG Attention Probability")
+    ax_line.set_xlabel("Layer")
+    ax_line.set_ylabel("CLS→REG Attention Probability")
+    ax_line.set_ylim(-0.02, 1.04)
+    ax_line.set_xticks(layers if num_layers <= 16 else layers[::2])
+    ax_line.grid(alpha=0.25)
+    ax_line.legend(fontsize=8)
+
+    vmax = max(float(mean_lh.max()), 1e-6)
+    im = ax_heat.imshow(mean_lh.T, aspect="auto", origin="lower", cmap="inferno", vmin=0.0, vmax=vmax)
+    ax_heat.set_title("Per-(Layer, Head) Mean CLS→REG Attention")
+    ax_heat.set_xlabel("Layer")
+    ax_heat.set_ylabel("Head")
+    tick_idx = np.arange(0, num_layers, max(1, num_layers // 8))
+    ax_heat.set_xticks(tick_idx)
+    ax_heat.set_xticklabels([str(i + 1) for i in tick_idx])
+    ax_heat.set_yticks(np.arange(num_heads))
+    ax_heat.set_yticklabels([str(h + 1) for h in range(num_heads)], fontsize=8)
+    fig.colorbar(im, ax=ax_heat, fraction=0.046, pad=0.04, label="Attention Probability")
+
+    fig.suptitle(f"{title_prefix}: CLS→REG Attention", fontsize=13, y=0.995)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
 def _render_all_plots(
     plots_dir: Path,
     norm_results: dict[str, dict[str, np.ndarray]],
@@ -1177,6 +1554,9 @@ def _render_all_plots(
     num_heads: int,
     num_patches: int,
     title_prefix: str,
+    cls_reg_cka_results: dict[str, np.ndarray] | None = None,
+    cls_reg_cos_results: dict[str, dict[str, np.ndarray]] | None = None,
+    attn_reg_stats: dict[str, np.ndarray] | None = None,
 ) -> None:
     """Render all analysis figures into plots_dir."""
     plots_dir.mkdir(parents=True, exist_ok=True)
@@ -1239,6 +1619,14 @@ def _render_all_plots(
         num_layers,
         title_prefix,
     )
+    if cls_reg_cka_results is not None:
+        _plot_cls_to_reg_cka(
+            plots_dir / "07b_cls_to_reg_cka.png",
+            cls_reg_cka_results,
+            reps,
+            num_layers,
+            title_prefix,
+        )
     _plot_cls_patch_cosine_curves(
         plots_dir / "08a_cls_patch_cosine_curves.png",
         cos_results,
@@ -1254,6 +1642,14 @@ def _render_all_plots(
             cmap="coolwarm",
             cbar_label="Cosine Similarity",
         )
+    if cls_reg_cos_results is not None:
+        _plot_cls_reg_cosine_curves(
+            plots_dir / "08c_cls_reg_cosine_curves.png",
+            cls_reg_cos_results,
+            reps,
+            num_layers,
+            title_prefix,
+        )
     _plot_spatial_layer_grid(
         plots_dir / "09a_cls_patch_attention_per_layer.png",
         attn_stats["attn_mean_per_layer"],
@@ -1267,6 +1663,14 @@ def _render_all_plots(
         attn_stats["attn_mean_per_layer_head"],
         title=f"{title_prefix}: CLS→Patch Attention per Layer × Head (mean over samples)",
     )
+    if attn_reg_stats is not None:
+        _plot_cls_reg_attention(
+            plots_dir / "09c_cls_reg_attention.png",
+            attn_reg_stats,
+            num_layers,
+            num_heads,
+            title_prefix,
+        )
     _plot_attention_entropy(
         plots_dir / "10_attention_entropy.png",
         attn_stats,
@@ -1348,10 +1752,30 @@ def replot_from_run(
     cls_patch_cka_results: dict[str, np.ndarray] = {}
     cos_results: dict[str, dict[str, np.ndarray]] = {}
 
+    is_ttr = ("ttr" in summary and bool(summary["ttr"]))
+    reg_norm_keys = ("reg_quantiles", "reg_mean", "reg_std", "reg_min", "reg_max")
+    cls_reg_cos_keys = ("mean", "std", "quantiles")
+    attn_reg_keys = ("mean_l", "std_l", "max_head_l", "mean_lh", "std_lh")
+    cls_reg_cka_results: dict[str, np.ndarray] | None = {} if is_ttr else None
+    cls_reg_cos_results: dict[str, dict[str, np.ndarray]] | None = {} if is_ttr else None
+    attn_reg_stats: dict[str, np.ndarray] | None = None
+
     with np.load(metrics_path, allow_pickle=False) as m:
-        npz_data: dict[str, np.ndarray] = {k_name: np.asarray(m[k_name]) for k_name in m.files} if refit_powerlaw else {}
+        missing_img_max_reps = [rep for rep in reps if f"{rep}_norm_patch_img_max_mean" not in m.files]
+        need_save_metrics = refit_powerlaw or len(missing_img_max_reps) > 0
+        npz_data: dict[str, np.ndarray] = {k_name: np.asarray(m[k_name]) for k_name in m.files} if need_save_metrics else {}
         for rep in reps:
             norm_results[rep] = {k_name: np.asarray(m[f"{rep}_norm_{k_name}"]) for k_name in norm_keys}
+            if f"{rep}_norm_patch_img_max_mean" in m.files:
+                norm_results[rep]["patch_img_max_mean"] = np.asarray(m[f"{rep}_norm_patch_img_max_mean"])
+            if is_ttr:
+                for reg_k in reg_norm_keys:
+                    norm_results[rep][reg_k] = np.asarray(m[f"{rep}_norm_{reg_k}"])
+                assert cls_reg_cka_results is not None and cls_reg_cos_results is not None
+                cls_reg_cka_results[rep] = np.asarray(m[f"{rep}_cls_to_reg_cka"])
+                cls_reg_cos_results[rep] = {
+                    k_name: np.asarray(m[f"{rep}_cls_reg_cos_{k_name}"]) for k_name in cls_reg_cos_keys
+                }
             cos_results[rep] = {k_name: np.asarray(m[f"{rep}_cls_patch_cos_{k_name}"]) for k_name in cos_keys}
             cls_patch_cka_results[rep] = np.asarray(m[f"{rep}_cls_to_mean_patch_cka"])
             geom_results[rep] = {}
@@ -1368,6 +1792,22 @@ def replot_from_run(
                     }
 
         attn_stats = {k_name: np.asarray(m[f"attn_{k_name}"]) for k_name in attn_keys}
+        if is_ttr:
+            attn_reg_stats = {k_name: np.asarray(m[f"attn_reg_{k_name}"]) for k_name in attn_reg_keys}
+
+    if missing_img_max_reps:
+        features_dir = Path(summary["features_dir"])
+        print(
+            f"Backfilling patch_img_max_mean for {missing_img_max_reps} in '{run_dir}' "
+            f"from '{features_dir}'..."
+        )
+        for rep in missing_img_max_reps:
+            patch_img_max_mean = compute_patch_img_max_mean(
+                patch_norm_path=features_dir / f"patch_norm_{rep}.npy",
+                num_layers=num_layers,
+            )
+            norm_results[rep]["patch_img_max_mean"] = patch_img_max_mean
+            npz_data[f"{rep}_norm_patch_img_max_mean"] = patch_img_max_mean
 
     if refit_powerlaw:
         print(
@@ -1401,17 +1841,20 @@ def replot_from_run(
         summary["spectrum_fit_max_rank"] = spectrum_fit_max_rank
         summary["spectrum_rel_tol"] = spectrum_rel_tol
 
+    if need_save_metrics:
         tmp_metrics_path = run_dir / "metrics.tmp.npz"
         tmp_summary_path = run_dir / "summary.tmp.json"
         try:
             np.savez_compressed(tmp_metrics_path, **npz_data)
-            with tmp_summary_path.open("w", encoding="utf-8") as f:
-                json.dump(summary, f, indent=2, sort_keys=True)
-                f.write("\n")
+            if refit_powerlaw:
+                with tmp_summary_path.open("w", encoding="utf-8") as f:
+                    json.dump(summary, f, indent=2, sort_keys=True)
+                    f.write("\n")
             os.replace(tmp_metrics_path, metrics_path)
-            os.replace(tmp_summary_path, summary_path)
+            if refit_powerlaw:
+                os.replace(tmp_summary_path, summary_path)
         except Exception as exc:
-            print(f"Error saving refit power-law metrics to '{run_dir}': {exc}")
+            print(f"Error saving updated metrics to '{run_dir}': {exc}")
             traceback.print_exc()
             for tmp_path in (tmp_metrics_path, tmp_summary_path):
                 if tmp_path.exists():
@@ -1438,6 +1881,9 @@ def replot_from_run(
         num_heads=num_heads,
         num_patches=num_patches,
         title_prefix=title_prefix,
+        cls_reg_cka_results=cls_reg_cka_results,
+        cls_reg_cos_results=cls_reg_cos_results,
+        attn_reg_stats=attn_reg_stats,
     )
     print(f"Replot complete in '{plots_dir}'.")
     return plots_dir
@@ -1464,6 +1910,7 @@ def analyze_features(
     spectrum_rel_tol: float = DEFAULT_SPECTRUM_REL_TOL,
     seed: int = DEFAULT_SEED,
     overwrite: bool = False,
+    ttr: bool = False,
 ) -> Path:
     """Compute all 10 layer-wise metrics across hook points and save metrics.npz, summary.json, and plots."""
     if not features_dir.is_dir():
@@ -1475,18 +1922,21 @@ def analyze_features(
 
     reps = list(REPRESENTATION_NAMES) if representations is None else list(dict.fromkeys(representations))
     toks = list(TOKEN_TYPES) if token_types is None else list(dict.fromkeys(token_types))
+    if ttr and TTR_TOKEN_TYPE not in toks:
+        toks.append(TTR_TOKEN_TYPE)
+    allowed_tokens = ALL_TOKEN_TYPES if ttr else TOKEN_TYPES
     ks = sorted(set(DEFAULT_KNN_KS if knn_ks is None else knn_ks))
     for rep in reps:
         if rep not in REPRESENTATION_NAMES:
             raise ValueError(f"Unsupported representation '{rep}'. Expected {REPRESENTATION_NAMES}.")
     for tok in toks:
-        if tok not in TOKEN_TYPES:
-            raise ValueError(f"Unsupported token type '{tok}'. Expected {TOKEN_TYPES}.")
+        if tok not in allowed_tokens:
+            raise ValueError(f"Unsupported token type '{tok}'. Expected {allowed_tokens}.")
 
     set_seed(seed)
     device = get_device()
     manifest = _load_manifest(features_dir)
-    _validate_feature_files(features_dir, manifest, reps, toks)
+    _validate_feature_files(features_dir, manifest, reps, toks, ttr=ttr)
 
     dataset_name = str(manifest["dataset_name"])
     model_name = str(manifest["model_name"])
@@ -1518,7 +1968,7 @@ def analyze_features(
 
     print(
         f"Analyzing '{dataset_name}' / '{model_name}' (N={num_samples}, L={num_layers}, D={embed_dim}, "
-        f"H={num_heads}, P={num_patches}) -> '{run_dir}' [device={device}, knn_ks={ks}]"
+        f"H={num_heads}, P={num_patches}, ttr={ttr}) -> '{run_dir}' [device={device}, knn_ks={ks}]"
     )
 
     npz_payload: dict[str, np.ndarray] = {}
@@ -1528,6 +1978,9 @@ def analyze_features(
     knn_results_by_k: dict[int, dict[str, dict[str, dict[str, np.ndarray]]]] = {k: {} for k in ks}
     cls_patch_cka_results: dict[str, np.ndarray] = {}
     cos_results: dict[str, dict[str, np.ndarray]] = {}
+    cls_reg_cka_results: dict[str, np.ndarray] | None = {} if ttr else None
+    cls_reg_cos_results: dict[str, dict[str, np.ndarray]] | None = {} if ttr else None
+    attn_reg_stats: dict[str, np.ndarray] | None = None
 
     try:
         # 1. Norms, Cosine similarity, Geometry, CKA, Mutual k-NN, CLS<->MeanPatch CKA per representation
@@ -1537,6 +1990,7 @@ def analyze_features(
                 cls_norm_path=features_dir / f"cls_norm_{rep}.npy",
                 patch_norm_path=features_dir / f"patch_norm_{rep}.npy",
                 num_layers=num_layers,
+                reg_norm_path=(features_dir / f"reg_norm_{rep}.npy") if ttr else None,
             )
             norm_results[rep] = norm_stats
             for k_name, arr in norm_stats.items():
@@ -1561,6 +2015,27 @@ def analyze_features(
             cls_patch_cka_results[rep] = cls_patch_cka
             npz_payload[f"{rep}_cls_to_mean_patch_cka"] = cls_patch_cka
 
+            if ttr:
+                print(f"  [rep={rep}] Computing CLS-to-REG CKA and cosine statistics...")
+                assert cls_reg_cka_results is not None and cls_reg_cos_results is not None
+                cls_reg_cka = compute_token_pair_cka(
+                    path_a=features_dir / f"cls_{rep}.npy",
+                    path_b=features_dir / f"reg_{rep}.npy",
+                    num_layers=num_layers,
+                    device=device,
+                )
+                cls_reg_cka_results[rep] = cls_reg_cka
+                npz_payload[f"{rep}_cls_to_reg_cka"] = cls_reg_cka
+
+                cls_reg_cos = compute_cls_reg_cosine_stats(
+                    cls_path=features_dir / f"cls_{rep}.npy",
+                    reg_path=features_dir / f"reg_{rep}.npy",
+                    num_layers=num_layers,
+                )
+                cls_reg_cos_results[rep] = cls_reg_cos
+                for k_name, arr in cls_reg_cos.items():
+                    npz_payload[f"{rep}_cls_reg_cos_{k_name}"] = arr
+
             geom_results[rep] = {}
             cka_results[rep] = {}
             for k in ks:
@@ -1582,7 +2057,7 @@ def analyze_features(
                     aniso_arr = np.empty(num_layers, dtype=np.float64)
 
                     for layer_idx in range(num_layers):
-                        x_layer = np.asarray(mm[:, layer_idx, :], dtype=np.float32)
+                        x_layer = _load_token_layer(mm, layer_idx, np.float32)
                         s_res = compute_spectral_metrics(
                             x_layer,
                             fit_min_rank=spectrum_fit_min_rank,
@@ -1656,6 +2131,17 @@ def analyze_features(
         for k_name, val in attn_stats.items():
             npz_payload[f"attn_{k_name}"] = val
 
+        if ttr:
+            print("  [attention] Streaming cls_to_reg_attn.npy...")
+            attn_reg_stats = compute_cls_reg_attention_stats(
+                attn_reg_path=features_dir / "cls_to_reg_attn.npy",
+                num_layers=num_layers,
+                num_heads=num_heads,
+                chunk_size=attn_chunk_size,
+            )
+            for k_name, val in attn_reg_stats.items():
+                npz_payload[f"attn_reg_{k_name}"] = val
+
         # 3. Generate Plots
         title_prefix = f"{dataset_name} ({model_name})"
         print("  [plots] Rendering figures...")
@@ -1676,6 +2162,9 @@ def analyze_features(
             num_heads=num_heads,
             num_patches=num_patches,
             title_prefix=title_prefix,
+            cls_reg_cka_results=cls_reg_cka_results,
+            cls_reg_cos_results=cls_reg_cos_results,
+            attn_reg_stats=attn_reg_stats,
         )
 
         # 4. Save metrics.npz and summary.json atomically
@@ -1694,6 +2183,7 @@ def analyze_features(
             "num_patches": num_patches,
             "representations": reps,
             "token_types": toks,
+            "ttr": bool(ttr),
             "metric_norm": metric_norm,
             "knn_ks": ks,
             "id_samples": min(id_samples, num_samples),
@@ -1727,6 +2217,12 @@ def analyze_features(
             "attention_entropy_mean_per_layer": attn_stats["entropy_mean_l"].tolist(),
             "attention_entropy_norm_mean_per_layer": attn_stats["entropy_norm_mean_l"].tolist(),
         }
+        if ttr:
+            assert cls_reg_cka_results is not None and cls_reg_cos_results is not None and attn_reg_stats is not None
+            for rep in reps:
+                summary["layerwise_summary"][rep]["cls_to_reg_cka"] = cls_reg_cka_results[rep].tolist()
+                summary["layerwise_summary"][rep]["cls_reg_cosine_mean"] = cls_reg_cos_results[rep]["mean"].tolist()
+            summary["cls_to_reg_attention_mean_per_layer"] = attn_reg_stats["mean_l"].tolist()
 
         with tmp_summary_path.open("w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2, sort_keys=True)
@@ -1789,9 +2285,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--token-types",
         nargs="+",
-        choices=TOKEN_TYPES,
+        choices=ALL_TOKEN_TYPES,
         default=list(TOKEN_TYPES),
-        help=f"Token types to analyze (default: {' '.join(TOKEN_TYPES)}).",
+        help=f"Token types to analyze (default: {' '.join(TOKEN_TYPES)}; 'reg' added automatically with --ttr).",
+    )
+    parser.add_argument(
+        "--ttr",
+        action="store_true",
+        help="Enable Test-Time Register mode: require reg_{rep}, reg_norm_{rep}, and cls_to_reg_attn in --features-dir and render REG metrics and plots (07b, 08c, 09c).",
     )
     parser.add_argument(
         "--metric-norm",
@@ -1890,6 +2391,7 @@ def main() -> None:
         spectrum_rel_tol=args.spectrum_rel_tol,
         seed=args.seed,
         overwrite=args.overwrite,
+        ttr=args.ttr,
     )
 
 

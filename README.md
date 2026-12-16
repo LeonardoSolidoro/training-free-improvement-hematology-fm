@@ -53,6 +53,8 @@ Compute representation geometry, Linear CKA, Mutual k-NN overlaps (`k=2, 20`), C
 sbatch jobs/analyze_layerwise.sbatch /p/project1/hai_1421/shared/group4/data/features/acevedo/dinobloom_l
 ```
 
+Pass `--ttr` on Test-Time Register feature directories to validate `REG` arrays.
+
 Existing runs can be replotted from saved `metrics.npz` and `summary.json` without recomputing metrics:
 
 ```bash
@@ -69,7 +71,7 @@ Evaluate every layer's CLS, mean patch, and CLS+mean patch representations acros
 sbatch jobs/eval_downstream.sbatch /p/project1/hai_1421/shared/group4/data/features/acevedo/dinobloom_l
 ```
 
-Optional forwarded flags include `--label-key labels` (to use Acevedo's 8 coarse classes instead of the default `labels_fine` 13 fine classes) and `--representations attn ffn block` (defaults to `block` only).
+Optional forwarded flags include `--label-key labels` (to use Acevedo's 8 coarse classes instead of the default `labels_fine` 13 fine classes), `--representations attn ffn block` (defaults to `block` only), and `--ttr` (to validate and evaluate the test-time `REG` token as a 4th representation).
 
 ---
 
@@ -88,7 +90,7 @@ python src/correlate_metrics_downstream.py \
 
 ## 8. Leave-One-Dataset-Out (LODO) Layer Selection
 
-Run Leave-One-Dataset-Out validation across all datasets (defaulting to `--layer-range second_half`, `--representations block`, and excluding monotonic final-layer metrics unless `--include-monotonic` is passed), writing `report.txt`, `summary.json`, `lodo_results.npz`, and per-fold + averaged heatmaps (`plots/fold_<dataset>/`, `plots/avg/`) directly into `--output-dir`:
+Run Leave-One-Dataset-Out validation across all datasets (defaulting to `--layer-range second_half`, `--representations block`, excluding monotonic final-layer metrics unless `--include-monotonic` is passed, and evaluating `cls`, `patch_mean`, plus `reg` when `--ttr` is passed), writing `report.txt`, `summary.json`, `lodo_results.npz`, and per-fold + averaged heatmaps (`plots/fold_<dataset>/`, `plots/avg/`) directly into `--output-dir`:
 
 ```bash
 python src/lodo_layer_selection.py \
@@ -115,6 +117,47 @@ sbatch jobs/ablate_anisotropy_downstream.sbatch /p/project1/hai_1421/shared/grou
 
 ---
 
+## 10. Test-Time Registers (TTR) Ablation
+
+Mitigate high-norm outlier tokens without retraining (Jiang et al., NeurIPS 2025) in three stages:
+
+1. **Calibrate register neurons** on an unlabeled subset of the training split (`1,000` images by default), auto-detecting `top_layer` and the outlier threshold from an existing analysis run and saving `register_neurons.json`, `neuron_activations.npz`, and `summary.txt` under `/p/project1/hai_1421/<user>/results/runs/<dataset_name>_<model_name>_register_neurons/`:
+
+```bash
+sbatch jobs/find_register_neurons.sbatch /p/project1/hai_1421/<user>/results/runs/acevedo_dinobloom_l
+```
+
+2. **Extract frozen TTR features** by appending 1 zero-initialized `REG` token at the end of the sequence (`idx = -1`), redirecting calibrated register-neuron MLP max activations into `REG`, zeroing non-register tokens on those neurons, and discarding `REG` when pooling/attending over patches—saving all 23 `.npy` arrays (`reg_*`, `reg_norm_*`, `cls_to_reg_attn`, plus the 16 standard arrays) and `manifest.json` under `/p/project1/hai_1421/shared/group4/data/features/<dataset_name>/<model_name>_ttr/`:
+
+```bash
+sbatch jobs/extract_layerwise_ttr.sbatch /p/project1/hai_1421/<user>/results/runs/acevedo_dinobloom_l_register_neurons
+```
+
+3. **Analyze & evaluate downstream performance** with `--ttr` (outputs save under `results/runs/<dataset_name>_<model_name>_ttr/` and `results/runs/<dataset_name>_<model_name>_ttr_downstream/`):
+
+```bash
+sbatch jobs/analyze_layerwise.sbatch /p/project1/hai_1421/shared/group4/data/features/acevedo/dinobloom_l_ttr --ttr
+sbatch jobs/eval_downstream.sbatch /p/project1/hai_1421/shared/group4/data/features/acevedo/dinobloom_l_ttr --ttr
+```
+
+4. **Run LODO layer selection with `--ttr`** across all 3 datasets (including `reg` alongside `cls` and `patch_mean`):
+
+```bash
+python src/lodo_layer_selection.py \
+  --analysis-dirs \
+    /p/project1/hai_1421/<user>/results/runs/acevedo_dinobloom_l_ttr \
+    /p/project1/hai_1421/<user>/results/runs/ku_optofil_pbc_dinobloom_l_ttr \
+    /p/project1/hai_1421/<user>/results/runs/mll23_dinobloom_l_ttr \
+  --downstream-dirs \
+    /p/project1/hai_1421/<user>/results/runs/acevedo_dinobloom_l_ttr_downstream \
+    /p/project1/hai_1421/<user>/results/runs/ku_optofil_pbc_dinobloom_l_ttr_downstream \
+    /p/project1/hai_1421/<user>/results/runs/mll23_dinobloom_l_ttr_downstream \
+  --output-dir /p/project1/hai_1421/<user>/results/runs/dinobloom_l_ttr_lodo \
+  --ttr
+```
+
+---
+
 ## Project Structure
 
 ```text
@@ -128,6 +171,8 @@ sbatch jobs/ablate_anisotropy_downstream.sbatch /p/project1/hai_1421/shared/grou
 │   ├── analyze_layerwise.sbatch
 │   ├── eval_downstream.sbatch
 │   ├── extract_layerwise.sbatch
+│   ├── extract_layerwise_ttr.sbatch
+│   ├── find_register_neurons.sbatch
 │   ├── job_template.sbatch
 │   └── preprocess_dataset.sbatch
 ├── scripts/
@@ -140,6 +185,8 @@ sbatch jobs/ablate_anisotropy_downstream.sbatch /p/project1/hai_1421/shared/grou
 │   ├── correlate_metrics_downstream.py
 │   ├── eval_downstream.py
 │   ├── extract_layerwise.py
+│   ├── extract_layerwise_ttr.py
+│   ├── find_register_neurons.py
 │   └── lodo_layer_selection.py
 ├── README.md
 └── requirements.txt

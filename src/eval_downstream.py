@@ -27,6 +27,8 @@ from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 DEFAULT_OUTPUT_ROOT = Path("/p/project1/hai_1421/solidoro1/results/runs")
 REPRESENTATION_NAMES: tuple[str, str, str] = ("attn", "ffn", "block")
 IMAGE_REP_NAMES: tuple[str, str, str] = ("cls", "patch_mean", "cls_patch_concat")
+TTR_IMAGE_REP_NAME: str = "reg"
+ALL_IMAGE_REP_NAMES: tuple[str, str, str, str] = ("cls", "patch_mean", "cls_patch_concat", "reg")
 LABEL_KEYS: tuple[str, str, str] = ("auto", "labels_fine", "labels")
 
 DEFAULT_KNN_KS: tuple[int, int] = (1, 20)
@@ -50,11 +52,13 @@ IMAGE_REP_COLORS: dict[str, str] = {
     "cls": "#1f77b4",
     "patch_mean": "#ff7f0e",
     "cls_patch_concat": "#2ca02c",
+    "reg": "#6a3d9a",
 }
 IMAGE_REP_LABELS: dict[str, str] = {
     "cls": "CLS",
     "patch_mean": "Mean Patch",
     "cls_patch_concat": "CLS + Mean Patch",
+    "reg": "REG",
 }
 PROBE_COLORS: dict[str, str] = {
     "knn_1": "#1f77b4",
@@ -243,6 +247,7 @@ def _load_layer_features(
     patch_mm: np.ndarray,
     layer_idx: int,
     image_rep: str,
+    reg_mm: np.ndarray | None = None,
 ) -> np.ndarray:
     """Load one layer (N, D) or (N, 2D) float32 array from memmaps."""
     if image_rep == "cls":
@@ -256,6 +261,13 @@ def _load_layer_features(
         patch_arr = np.array(patch_mm[:, layer_idx, :], dtype=np.float32, copy=True)
         # shape: (N, 2*D)
         return np.concatenate([cls_arr, patch_arr], axis=-1)
+    if image_rep == "reg":
+        if reg_mm is None:
+            raise ValueError("reg_mm must be provided when evaluating image_rep='reg'.")
+        if reg_mm.ndim != 4 or reg_mm.shape[2] != 1:
+            raise ValueError(f"Expected 4D reg_mm shape (N, L, 1, D), got {reg_mm.shape}.")
+        # shape: (N, D)
+        return np.array(reg_mm[:, layer_idx, 0, :], dtype=np.float32, copy=True)
     raise ValueError(f"Unsupported image representation '{image_rep}'.")
 
 
@@ -617,6 +629,7 @@ def _plot_knn_classification(
     knn_ks: list[int],
     num_layers: int,
     title_prefix: str,
+    image_rep_names: tuple[str, ...] | list[str] = IMAGE_REP_NAMES,
 ) -> None:
     layers = np.arange(1, num_layers + 1)
     metric_cols = (("accuracy", "Accuracy"), ("weighted_f1", "Weighted F1"), ("tail_f1", "Tail-Class F1"))
@@ -625,7 +638,7 @@ def _plot_knn_classification(
     for r_idx, k in enumerate(knn_ks):
         for c_idx, (m_key, m_label) in enumerate(metric_cols):
             ax = axes[r_idx, c_idx]
-            for img_rep in IMAGE_REP_NAMES:
+            for img_rep in image_rep_names:
                 vals = results[img_rep][f"knn_{k}_{m_key}"]
                 ax.plot(
                     layers,
@@ -656,11 +669,13 @@ def _plot_knn_retrieval(
     retrieval_ks: list[int],
     num_layers: int,
     title_prefix: str,
+    image_rep_names: tuple[str, ...] | list[str] = IMAGE_REP_NAMES,
 ) -> None:
     layers = np.arange(1, num_layers + 1)
-    fig, axes = plt.subplots(2, 3, figsize=(15.5, 8.2), squeeze=False, sharex=True)
+    n_cols = len(image_rep_names)
+    fig, axes = plt.subplots(2, n_cols, figsize=(5.1 * n_cols, 8.2), squeeze=False, sharex=True)
 
-    for c_idx, img_rep in enumerate(IMAGE_REP_NAMES):
+    for c_idx, img_rep in enumerate(image_rep_names):
         for k in retrieval_ks:
             axes[0, c_idx].plot(layers, results[img_rep][f"ret_p_{k}"], marker="o", markersize=3.0, label=f"k={k}")
             axes[1, c_idx].plot(layers, results[img_rep][f"ret_r_{k}"], marker="o", markersize=3.0, label=f"k={k}")
@@ -690,6 +705,7 @@ def _plot_linear_and_mlp(
     results: dict[str, dict[str, Any]],
     num_layers: int,
     title_prefix: str,
+    image_rep_names: tuple[str, ...] | list[str] = IMAGE_REP_NAMES,
 ) -> None:
     layers = np.arange(1, num_layers + 1)
     metric_cols = (("accuracy", "Accuracy"), ("weighted_f1", "Weighted F1"), ("tail_f1", "Tail-Class F1"))
@@ -699,7 +715,7 @@ def _plot_linear_and_mlp(
     for r_idx, (p_key, p_title) in enumerate(rows):
         for c_idx, (m_key, m_label) in enumerate(metric_cols):
             ax = axes[r_idx, c_idx]
-            for img_rep in IMAGE_REP_NAMES:
+            for img_rep in image_rep_names:
                 ax.plot(
                     layers,
                     results[img_rep][f"{p_key}_{m_key}"],
@@ -729,14 +745,16 @@ def _plot_all_probes_comparison(
     knn_ks: list[int],
     num_layers: int,
     title_prefix: str,
+    image_rep_names: tuple[str, ...] | list[str] = IMAGE_REP_NAMES,
 ) -> None:
     layers = np.arange(1, num_layers + 1)
     metric_rows = (("accuracy", "Accuracy"), ("weighted_f1", "Weighted F1"), ("tail_f1", "Tail-Class F1"))
     probe_prefixes = [f"knn_{k}" for k in knn_ks] + ["linear", "mlp"]
+    n_cols = len(image_rep_names)
 
-    fig, axes = plt.subplots(3, 3, figsize=(15.5, 11.5), squeeze=False, sharex=True)
+    fig, axes = plt.subplots(3, n_cols, figsize=(5.1 * n_cols, 11.5), squeeze=False, sharex=True)
     for r_idx, (m_key, m_label) in enumerate(metric_rows):
-        for c_idx, img_rep in enumerate(IMAGE_REP_NAMES):
+        for c_idx, img_rep in enumerate(image_rep_names):
             ax = axes[r_idx, c_idx]
             for p_prefix in probe_prefixes:
                 vals = results[img_rep][f"{p_prefix}_{m_key}"]
@@ -768,15 +786,17 @@ def _plot_rare_class_performance(
     rare_class_indices: np.ndarray,
     num_layers: int,
     title_prefix: str,
+    image_rep_names: tuple[str, ...] | list[str] = IMAGE_REP_NAMES,
 ) -> None:
     layers = np.arange(1, num_layers + 1)
     probe_prefixes = [f"knn_{k}" for k in knn_ks] + ["linear", "mlp"]
     rare_set = set(rare_class_indices.tolist())
+    n_cols = len(image_rep_names)
 
-    fig = plt.figure(figsize=(15.5, 9.5))
-    gs = fig.add_gridspec(2, 3, height_ratios=[1.0, 1.35])
+    fig = plt.figure(figsize=(5.1 * n_cols, 9.5))
+    gs = fig.add_gridspec(2, n_cols, height_ratios=[1.0, 1.35])
 
-    for c_idx, img_rep in enumerate(IMAGE_REP_NAMES):
+    for c_idx, img_rep in enumerate(image_rep_names):
         ax = fig.add_subplot(gs[0, c_idx])
         for p_prefix in probe_prefixes:
             color = PROBE_COLORS[p_prefix] if p_prefix in PROBE_COLORS else "#9467bd"
@@ -815,6 +835,7 @@ def _plot_fewshot_probing(
     num_seeds: int,
     num_layers: int,
     title_prefix: str,
+    image_rep_names: tuple[str, ...] | list[str] = IMAGE_REP_NAMES,
 ) -> None:
     layers = np.arange(1, num_layers + 1)
     metric_cols = (("accuracy", "Accuracy"), ("weighted_f1", "Weighted F1"), ("tail_f1", "Tail-Class F1"))
@@ -823,7 +844,7 @@ def _plot_fewshot_probing(
     for r_idx, k_shot in enumerate(shots):
         for c_idx, (m_key, m_label) in enumerate(metric_cols):
             ax = axes[r_idx, c_idx]
-            for img_rep in IMAGE_REP_NAMES:
+            for img_rep in image_rep_names:
                 mean_vals = results[img_rep][f"fewshot_{k_shot}_{m_key}_mean"]
                 std_vals = results[img_rep][f"fewshot_{k_shot}_{m_key}_std"]
                 color = IMAGE_REP_COLORS[img_rep]
@@ -853,6 +874,7 @@ def _plot_best_layer_table(
     num_layers: int,
     title_prefix: str,
     include_trained_probes: bool = True,
+    image_rep_names: tuple[str, ...] | list[str] = IMAGE_REP_NAMES,
 ) -> None:
     """Plot per-representation Score x Task summary tables showing best layer and best score."""
     cls_scores: tuple[tuple[str, str], ...] = (
@@ -872,13 +894,14 @@ def _plot_best_layer_table(
     )
     ret_cols = [f"k={k}" for k in retrieval_ks]
 
+    n_rows = len(image_rep_names)
     n_cls_cols = len(cls_tasks)
     n_ret_cols = len(retrieval_ks)
-    fig = plt.figure(figsize=(max(13.5, 1.35 * (n_cls_cols + n_ret_cols)), 3.3 * len(IMAGE_REP_NAMES)))
-    gs = fig.add_gridspec(len(IMAGE_REP_NAMES), 2, width_ratios=[n_cls_cols, n_ret_cols])
+    fig = plt.figure(figsize=(max(13.5, 1.35 * (n_cls_cols + n_ret_cols)), 3.3 * n_rows))
+    gs = fig.add_gridspec(n_rows, 2, width_ratios=[n_cls_cols, n_ret_cols])
     cmap = plt.get_cmap("YlGnBu")
 
-    for r_idx, img_rep in enumerate(IMAGE_REP_NAMES):
+    for r_idx, img_rep in enumerate(image_rep_names):
         rep_res = results[img_rep]
 
         # Left panel: Classification Score x Task
@@ -959,14 +982,42 @@ def _render_rep_plots(
     num_layers: int,
     title_prefix: str,
     include_trained_probes: bool = True,
+    image_rep_names: tuple[str, ...] | list[str] = IMAGE_REP_NAMES,
 ) -> None:
     """Render downstream plots for a single hook representation (optionally skipping Linear/MLP plots)."""
     plots_dir.mkdir(parents=True, exist_ok=True)
-    _plot_knn_classification(plots_dir / f"{prefix}01_knn_classification_per_layer.png", rep_results, ks, num_layers, title_prefix)
-    _plot_knn_retrieval(plots_dir / f"{prefix}02_knn_retrieval_per_layer.png", rep_results, ret_ks, num_layers, title_prefix)
+    _plot_knn_classification(
+        plots_dir / f"{prefix}01_knn_classification_per_layer.png",
+        rep_results,
+        ks,
+        num_layers,
+        title_prefix,
+        image_rep_names=image_rep_names,
+    )
+    _plot_knn_retrieval(
+        plots_dir / f"{prefix}02_knn_retrieval_per_layer.png",
+        rep_results,
+        ret_ks,
+        num_layers,
+        title_prefix,
+        image_rep_names=image_rep_names,
+    )
     if include_trained_probes:
-        _plot_linear_and_mlp(plots_dir / f"{prefix}03_linear_probe_and_mlp_per_layer.png", rep_results, num_layers, title_prefix)
-        _plot_all_probes_comparison(plots_dir / f"{prefix}04_all_probes_comparison.png", rep_results, ks, num_layers, title_prefix)
+        _plot_linear_and_mlp(
+            plots_dir / f"{prefix}03_linear_probe_and_mlp_per_layer.png",
+            rep_results,
+            num_layers,
+            title_prefix,
+            image_rep_names=image_rep_names,
+        )
+        _plot_all_probes_comparison(
+            plots_dir / f"{prefix}04_all_probes_comparison.png",
+            rep_results,
+            ks,
+            num_layers,
+            title_prefix,
+            image_rep_names=image_rep_names,
+        )
         _plot_rare_class_performance(
             plots_dir / f"{prefix}05_rare_class_performance.png",
             rep_results,
@@ -975,6 +1026,7 @@ def _render_rep_plots(
             rare_class_indices,
             num_layers,
             title_prefix,
+            image_rep_names=image_rep_names,
         )
     _plot_fewshot_probing(
         plots_dir / f"{prefix}06_fewshot_probing_per_layer.png",
@@ -983,6 +1035,7 @@ def _render_rep_plots(
         fewshot_seeds,
         num_layers,
         title_prefix,
+        image_rep_names=image_rep_names,
     )
     _plot_best_layer_table(
         plots_dir / f"{prefix}07_best_layer_summary_table.png",
@@ -993,6 +1046,7 @@ def _render_rep_plots(
         num_layers,
         title_prefix,
         include_trained_probes=include_trained_probes,
+        image_rep_names=image_rep_names,
     )
 
 
@@ -1014,6 +1068,10 @@ def replot_from_run(run_dir: Path) -> Path:
     class_names = [str(c) for c in summary["class_names"]]
     rare_class_indices = np.asarray(summary["rare_class_indices"], dtype=np.int64)
     reps = [str(r) for r in summary["representations"]]
+    image_reps = [str(img_rep) for img_rep in summary["image_representations"]]
+    for img_rep in image_reps:
+        if img_rep not in ALL_IMAGE_REP_NAMES:
+            raise ValueError(f"Unsupported image_representation '{img_rep}' in '{summary_path}'.")
     ks = [int(k) for k in summary["knn_ks"]]
     ret_ks = [int(k) for k in summary["retrieval_ks"]]
     fewshot_cfg = summary["fewshot_config"]
@@ -1025,7 +1083,7 @@ def replot_from_run(run_dir: Path) -> Path:
     with np.load(metrics_path, allow_pickle=False) as m:
         for rep in reps:
             rep_results: dict[str, dict[str, Any]] = {}
-            for img_rep in IMAGE_REP_NAMES:
+            for img_rep in image_reps:
                 key_prefix = f"{rep}_{img_rep}_"
                 rep_results[img_rep] = {
                     k_name[len(key_prefix):]: np.asarray(m[k_name])
@@ -1035,7 +1093,7 @@ def replot_from_run(run_dir: Path) -> Path:
                 if not rep_results[img_rep]:
                     raise KeyError(f"No metrics found with prefix '{key_prefix}' in '{metrics_path}'.")
 
-            num_layers = int(rep_results[IMAGE_REP_NAMES[0]]["linear_accuracy"].shape[0])
+            num_layers = int(rep_results[image_reps[0]]["linear_accuracy"].shape[0])
             prefix = "" if len(reps) == 1 else f"{rep}_"
             title_prefix = f"{dataset_name} ({model_name}, {label_key}, {rep})"
             _render_rep_plots(
@@ -1051,6 +1109,7 @@ def replot_from_run(run_dir: Path) -> Path:
                 num_layers=num_layers,
                 title_prefix=title_prefix,
                 include_trained_probes=("reused_trained_probes_from" not in summary),
+                image_rep_names=image_reps,
             )
 
     print(f"Replot complete in '{plots_dir}'.")
@@ -1086,6 +1145,7 @@ def evaluate_downstream(
     knn_batch_size: int = DEFAULT_KNN_BATCH_SIZE,
     seed: int = DEFAULT_SEED,
     overwrite: bool = False,
+    ttr: bool = False,
 ) -> Path:
     """Evaluate layer-wise downstream probes, retrieval, rare-class, and few-shot performance."""
     if not features_dir.is_dir():
@@ -1097,6 +1157,7 @@ def evaluate_downstream(
     for rep in reps:
         if rep not in REPRESENTATION_NAMES:
             raise ValueError(f"Unsupported representation '{rep}'. Expected one of {REPRESENTATION_NAMES}.")
+    image_reps = list(ALL_IMAGE_REP_NAMES) if ttr else list(IMAGE_REP_NAMES)
 
     ks = sorted(set(DEFAULT_KNN_KS if knn_ks is None else knn_ks))
     ret_ks = sorted(set(DEFAULT_RETRIEVAL_KS if retrieval_ks is None else retrieval_ks))
@@ -1112,6 +1173,7 @@ def evaluate_downstream(
     num_samples = int(manifest["num_samples"])
     num_layers = int(manifest["num_layers"])
     embed_dim = int(manifest["embed_dim"])
+    arrays_meta = manifest["arrays"]
 
     resolved_meta_path = meta_path if meta_path is not None else Path(manifest["dataset_dir"]) / "meta.npz"
     labels, class_names, groups, group_key, resolved_label_key, default_label_key = load_labels_and_groups(
@@ -1134,6 +1196,23 @@ def evaluate_downstream(
                     )
             finally:
                 del arr
+
+        if ttr:
+            reg_key = f"reg_{rep}"
+            if reg_key not in arrays_meta:
+                raise KeyError(f"Manifest 'arrays' in '{features_dir}' is missing '{reg_key}' required by --ttr.")
+            reg_path = features_dir / f"{reg_key}.npy"
+            if not reg_path.is_file():
+                raise FileNotFoundError(f"Missing required TTR register array '{reg_path}'.")
+            reg_arr = np.load(reg_path, mmap_mode="r")
+            try:
+                expected_reg_shape = (num_samples, num_layers, 1, embed_dim)
+                if reg_arr.shape != expected_reg_shape:
+                    raise ValueError(
+                        f"Array '{reg_path}' has shape {reg_arr.shape}, expected {expected_reg_shape}."
+                    )
+            finally:
+                del reg_arr
 
     train_idx, test_idx, train_fit_idx, val_idx = make_leak_free_splits(labels, groups, seed=seed)
     y_train_full = labels[train_idx]
@@ -1183,10 +1262,11 @@ def evaluate_downstream(
         for rep in reps:
             cls_mm = np.load(features_dir / f"cls_{rep}.npy", mmap_mode="r")
             patch_mm = np.load(features_dir / f"patch_mean_{rep}.npy", mmap_mode="r")
+            reg_mm = np.load(features_dir / f"reg_{rep}.npy", mmap_mode="r") if ttr else None
             rep_results: dict[str, dict[str, Any]] = {}
 
             try:
-                for img_rep in IMAGE_REP_NAMES:
+                for img_rep in image_reps:
                     print(f"  [rep={rep}, image_rep={img_rep}] Evaluating {num_layers} layers...")
                     res: dict[str, np.ndarray] = {}
                     for k in ks:
@@ -1217,7 +1297,7 @@ def evaluate_downstream(
                         res[f"fewshot_{k_shot}_tail_f1_std"] = np.empty(num_layers, dtype=np.float64)
 
                     for layer_idx in range(num_layers):
-                        x_all = _load_layer_features(cls_mm, patch_mm, layer_idx, img_rep)
+                        x_all = _load_layer_features(cls_mm, patch_mm, layer_idx, img_rep, reg_mm=reg_mm)
                         x_tr_full = torch.from_numpy(x_all[train_idx])
                         x_te = torch.from_numpy(x_all[test_idx])
                         x_tr_fit = torch.from_numpy(x_all[train_fit_idx])
@@ -1324,6 +1404,8 @@ def evaluate_downstream(
             finally:
                 del cls_mm
                 del patch_mm
+                if reg_mm is not None:
+                    del reg_mm
 
             prefix = "" if len(reps) == 1 else f"{rep}_"
             title_prefix = f"{dataset_name} ({model_name}, {resolved_label_key}, {rep})"
@@ -1341,6 +1423,7 @@ def evaluate_downstream(
                 num_layers=num_layers,
                 title_prefix=title_prefix,
                 include_trained_probes=True,
+                image_rep_names=image_reps,
             )
 
             summary_reps[rep] = {
@@ -1368,7 +1451,7 @@ def evaluate_downstream(
                         for s in shots
                     },
                 }
-                for img_rep in IMAGE_REP_NAMES
+                for img_rep in image_reps
             }
 
         np.savez(tmp_metrics_path, **npz_payload)
@@ -1380,6 +1463,7 @@ def evaluate_downstream(
             "output_dir": str(run_dir),
             "dataset_name": dataset_name,
             "model_name": model_name,
+            "ttr": bool(ttr),
             "label_key": resolved_label_key,
             "group_key": group_key,
             "num_samples": num_samples,
@@ -1396,7 +1480,7 @@ def evaluate_downstream(
             "rare_class_names": [class_names[i] for i in rare_class_indices.tolist()],
             "train_class_counts": {class_names[i]: int(train_counts[i]) for i in range(num_classes)},
             "representations": reps,
-            "image_representations": list(IMAGE_REP_NAMES),
+            "image_representations": image_reps,
             "knn_ks": ks,
             "knn_temperature": knn_temperature,
             "retrieval_ks": ret_ks,
@@ -1499,6 +1583,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rare-class-fraction", type=float, default=DEFAULT_RARE_CLASS_FRACTION, help="Bottom fraction of classes treated as rare/tail (default: 0.25).")
     parser.add_argument("--knn-batch-size", type=int, default=DEFAULT_KNN_BATCH_SIZE, help="Query batch size for k-NN cosine similarity.")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Global random seed (default: 42).")
+    parser.add_argument(
+        "--ttr",
+        action="store_true",
+        help="Enable Test-Time Register mode: require reg_{rep}.npy in --features-dir and evaluate/plot REG as a 4th representation.",
+    )
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing output files if present.")
     args = parser.parse_args(argv)
     if args.replot_dir is not None:
@@ -1538,6 +1627,7 @@ def main() -> None:
         knn_batch_size=args.knn_batch_size,
         seed=args.seed,
         overwrite=args.overwrite,
+        ttr=args.ttr,
     )
 
 
