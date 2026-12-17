@@ -35,6 +35,7 @@ DEFAULT_ATTN_CHUNK_SIZE: int = 1024
 DEFAULT_SPECTRUM_FIT_MIN_RANK: int = 1
 DEFAULT_SPECTRUM_FIT_MAX_RANK: int | None = None
 DEFAULT_SPECTRUM_REL_TOL: float = 1e-10
+DEFAULT_NORM_SAMPLE_IDX: int = 0
 DEFAULT_SEED: int = 42
 
 REP_COLORS: dict[str, str] = {
@@ -217,18 +218,75 @@ def compute_patch_img_max_mean(
         del patch_mm
 
 
+def compute_patch_norm_spatial_maps(
+    patch_norm_path: Path,
+    num_layers: int,
+    grid_size: int,
+    sample_idx: int = DEFAULT_NORM_SAMPLE_IDX,
+) -> dict[str, np.ndarray]:
+    """Compute per-layer (G x G) dataset-mean and single-image spatial L2 norm maps from patch_norm_{rep}.npy."""
+    if not patch_norm_path.is_file():
+        raise FileNotFoundError(f"Missing patch norm file: '{patch_norm_path}'")
+
+    patch_mm = np.load(patch_norm_path, mmap_mode="r")
+    try:
+        # patch_mm shape: (N, L, P)
+        expected_patches = grid_size * grid_size
+        if patch_mm.ndim != 3 or patch_mm.shape[1] != num_layers or patch_mm.shape[2] != expected_patches:
+            raise ValueError(
+                f"Expected patch_mm shape (N, {num_layers}, {expected_patches}) in '{patch_norm_path}', "
+                f"got {patch_mm.shape}."
+            )
+        n_samples = int(patch_mm.shape[0])
+        if sample_idx < 0 or sample_idx >= n_samples:
+            raise IndexError(
+                f"norm_sample_idx={sample_idx} out of bounds for N={n_samples} in '{patch_norm_path}'."
+            )
+
+        # patch_spatial_mean shape: (L, G, G)
+        patch_spatial_mean = np.empty((num_layers, grid_size, grid_size), dtype=np.float64)
+        for layer_idx in range(num_layers):
+            # p_mat shape: (N, P)
+            p_mat = np.asarray(patch_mm[:, layer_idx, :], dtype=np.float64)
+            patch_spatial_mean[layer_idx] = p_mat.mean(axis=0).reshape(grid_size, grid_size)
+
+        # patch_spatial_sample shape: (L, G, G)
+        patch_spatial_sample = np.asarray(patch_mm[sample_idx], dtype=np.float64).reshape(
+            num_layers, grid_size, grid_size
+        )
+        return {
+            "patch_spatial_mean": patch_spatial_mean,
+            "patch_spatial_sample": patch_spatial_sample,
+        }
+    finally:
+        del patch_mm
+
+
 def compute_norm_quantiles(
     cls_norm_path: Path,
     patch_norm_path: Path,
     num_layers: int,
+    grid_size: int,
+    sample_idx: int = DEFAULT_NORM_SAMPLE_IDX,
     reg_norm_path: Path | None = None,
 ) -> dict[str, np.ndarray]:
-    """Compute per-layer norm quantiles, min/max, mean, std, and mean per-image patch max."""
+    """Compute per-layer norm quantiles, min/max, mean, std, mean per-image patch max, and spatial maps."""
     cls_mm = np.load(cls_norm_path, mmap_mode="r")
     patch_mm = np.load(patch_norm_path, mmap_mode="r")
     reg_mm = np.load(reg_norm_path, mmap_mode="r") if reg_norm_path is not None else None
     try:
         # cls_mm shape: (N, L), patch_mm shape: (N, L, P), reg_mm shape: (N, L, 1)
+        expected_patches = grid_size * grid_size
+        if patch_mm.ndim != 3 or patch_mm.shape[1] != num_layers or patch_mm.shape[2] != expected_patches:
+            raise ValueError(
+                f"Expected patch_norm shape (N, {num_layers}, {expected_patches}) in '{patch_norm_path}', "
+                f"got {patch_mm.shape}."
+            )
+        n_samples = int(patch_mm.shape[0])
+        if sample_idx < 0 or sample_idx >= n_samples:
+            raise IndexError(
+                f"norm_sample_idx={sample_idx} out of bounds for N={n_samples} in '{patch_norm_path}'."
+            )
         if reg_mm is not None and (reg_mm.ndim != 3 or reg_mm.shape[2] != 1):
             raise ValueError(
                 f"Expected reg_norm shape (N, {num_layers}, 1) in '{reg_norm_path}', got {reg_mm.shape}."
@@ -245,6 +303,9 @@ def compute_norm_quantiles(
         patch_min = np.empty(num_layers, dtype=np.float64)
         patch_max = np.empty(num_layers, dtype=np.float64)
         patch_img_max_mean = np.empty(num_layers, dtype=np.float64)
+        # patch_spatial_mean shape: (L, G, G), patch_spatial_sample shape: (L, G, G)
+        patch_spatial_mean = np.empty((num_layers, grid_size, grid_size), dtype=np.float64)
+        patch_spatial_sample = np.empty((num_layers, grid_size, grid_size), dtype=np.float64)
 
         if reg_mm is not None:
             reg_q = np.empty((num_layers, n_q), dtype=np.float64)
@@ -258,6 +319,8 @@ def compute_norm_quantiles(
             # p_mat shape: (N, P)
             p_mat = np.asarray(patch_mm[:, layer_idx, :], dtype=np.float64)
             patch_img_max_mean[layer_idx] = float(p_mat.max(axis=1).mean())
+            patch_spatial_mean[layer_idx] = p_mat.mean(axis=0).reshape(grid_size, grid_size)
+            patch_spatial_sample[layer_idx] = p_mat[sample_idx].reshape(grid_size, grid_size)
             p_vals = p_mat.ravel()
 
             cls_q[layer_idx] = np.quantile(c_vals, NORM_QUANTILE_LEVELS)
@@ -293,6 +356,8 @@ def compute_norm_quantiles(
             "patch_min": patch_min,
             "patch_max": patch_max,
             "patch_img_max_mean": patch_img_max_mean,
+            "patch_spatial_mean": patch_spatial_mean,
+            "patch_spatial_sample": patch_spatial_sample,
         }
         if reg_mm is not None:
             result["reg_quantiles"] = reg_q
@@ -1368,14 +1433,18 @@ def _plot_spatial_layer_grid(
     cbar_label: str,
     vmin: float | None = None,
     vmax: float | None = None,
+    per_layer_scale: bool = False,
 ) -> None:
     """Plot a grid of per-layer (√P x √P) spatial heatmaps."""
     # spatial_maps shape: (L, G, G)
     num_layers = int(spatial_maps.shape[0])
     ncols = min(6, num_layers)
     nrows = math.ceil(num_layers / ncols)
-    lo = float(spatial_maps.min()) if vmin is None else vmin
-    hi = float(spatial_maps.max()) if vmax is None else vmax
+    if per_layer_scale:
+        lo, hi = 0.0, 1.0
+    else:
+        lo = float(spatial_maps.min()) if vmin is None else vmin
+        hi = float(spatial_maps.max()) if vmax is None else vmax
 
     fig, axes = plt.subplots(nrows, ncols, figsize=(2.4 * ncols + 0.8, 2.3 * nrows + 0.6), squeeze=False)
     last_im = None
@@ -1383,8 +1452,21 @@ def _plot_spatial_layer_grid(
         r, c = divmod(idx, ncols)
         ax = axes[r, c]
         if idx < num_layers:
-            last_im = ax.imshow(spatial_maps[idx], cmap=cmap, vmin=lo, vmax=hi)
-            ax.set_title(f"Layer {idx + 1}", fontsize=9)
+            layer_map = spatial_maps[idx]
+            if per_layer_scale:
+                l_min = float(layer_map.min())
+                l_max = float(layer_map.max())
+                if l_max > l_min:
+                    disp_map = (layer_map - l_min) / (l_max - l_min)
+                else:
+                    disp_map = np.zeros_like(layer_map, dtype=np.float64)
+                fmt = ".2f" if l_max < 10.0 else (".1f" if l_max < 100.0 else ".0f")
+                range_str = f"[{l_min:{fmt}}\u2013{l_max:{fmt}}]"
+                last_im = ax.imshow(disp_map, cmap=cmap, vmin=lo, vmax=hi)
+                ax.set_title(f"L{idx + 1} {range_str}", fontsize=8.5)
+            else:
+                last_im = ax.imshow(layer_map, cmap=cmap, vmin=lo, vmax=hi)
+                ax.set_title(f"Layer {idx + 1}", fontsize=9)
         ax.axis("off")
 
     if last_im is not None:
@@ -1554,6 +1636,7 @@ def _render_all_plots(
     num_heads: int,
     num_patches: int,
     title_prefix: str,
+    norm_sample_idx: int = DEFAULT_NORM_SAMPLE_IDX,
     cls_reg_cka_results: dict[str, np.ndarray] | None = None,
     cls_reg_cos_results: dict[str, dict[str, np.ndarray]] | None = None,
     attn_reg_stats: dict[str, np.ndarray] | None = None,
@@ -1567,6 +1650,26 @@ def _render_all_plots(
         num_layers,
         title_prefix,
     )
+    for rep in reps:
+        _plot_spatial_layer_grid(
+            plots_dir / f"01b_patch_norm_heatmaps_mean_{rep}.png",
+            norm_results[rep]["patch_spatial_mean"],
+            title=f"{title_prefix}: {REP_LABELS[rep]} \u2014 Mean Patch Token L2 Norm per Layer (per-layer scale)",
+            cmap="inferno",
+            cbar_label="Relative Patch L2 Norm (per-layer min\u2013max)",
+            per_layer_scale=True,
+        )
+        _plot_spatial_layer_grid(
+            plots_dir / f"01c_patch_norm_heatmaps_sample{norm_sample_idx}_{rep}.png",
+            norm_results[rep]["patch_spatial_sample"],
+            title=(
+                f"{title_prefix}: {REP_LABELS[rep]} \u2014 Patch Token L2 Norm per Layer "
+                f"(Sample {norm_sample_idx}, per-layer scale)"
+            ),
+            cmap="inferno",
+            cbar_label="Relative Patch L2 Norm (per-layer min\u2013max)",
+            per_layer_scale=True,
+        )
     _plot_spectral_entropy_and_erank(
         plots_dir / "02_spectral_entropy_effective_rank.png",
         geom_results,
@@ -1687,8 +1790,9 @@ def replot_from_run(
     spectrum_fit_min_rank: int = DEFAULT_SPECTRUM_FIT_MIN_RANK,
     spectrum_fit_max_rank: int | None = DEFAULT_SPECTRUM_FIT_MAX_RANK,
     spectrum_rel_tol: float = DEFAULT_SPECTRUM_REL_TOL,
+    norm_sample_idx: int | None = None,
 ) -> Path:
-    """Regenerate all plots from saved metrics.npz and summary.json, optionally refitting power-law alpha/R^2."""
+    """Regenerate all plots from saved metrics.npz and summary.json, optionally refitting power-law or backfilling norm heatmaps."""
     summary_path = run_dir / "summary.json"
     metrics_path = run_dir / "metrics.npz"
     if not summary_path.is_file():
@@ -1705,10 +1809,22 @@ def replot_from_run(
     num_layers = int(summary["num_layers"])
     num_heads = int(summary["num_heads"])
     num_patches = int(summary["num_patches"])
+    grid_size = math.isqrt(num_patches)
+    if grid_size * grid_size != num_patches:
+        raise ValueError(f"Expected square num_patches in '{summary_path}', got {num_patches}.")
     reps = [str(r) for r in summary["representations"]]
     toks = [str(t) for t in summary["token_types"]]
     metric_norm = str(summary["metric_norm"])
     ks = [int(k) for k in summary["knn_ks"]]
+
+    saved_sample_idx = int(summary["norm_sample_idx"]) if "norm_sample_idx" in summary else None
+    target_sample_idx = (
+        int(norm_sample_idx)
+        if norm_sample_idx is not None
+        else (saved_sample_idx if saved_sample_idx is not None else DEFAULT_NORM_SAMPLE_IDX)
+    )
+    if target_sample_idx < 0 or target_sample_idx >= num_samples:
+        raise IndexError(f"norm_sample_idx={target_sample_idx} out of bounds for N={num_samples} in '{run_dir}'.")
 
     norm_keys = (
         "cls_quantiles",
@@ -1760,14 +1876,29 @@ def replot_from_run(
     cls_reg_cos_results: dict[str, dict[str, np.ndarray]] | None = {} if is_ttr else None
     attn_reg_stats: dict[str, np.ndarray] | None = None
 
+    sample_idx_changed = saved_sample_idx != target_sample_idx
     with np.load(metrics_path, allow_pickle=False) as m:
         missing_img_max_reps = [rep for rep in reps if f"{rep}_norm_patch_img_max_mean" not in m.files]
-        need_save_metrics = refit_powerlaw or len(missing_img_max_reps) > 0
-        npz_data: dict[str, np.ndarray] = {k_name: np.asarray(m[k_name]) for k_name in m.files} if need_save_metrics else {}
+        missing_spatial_mean_reps = [rep for rep in reps if f"{rep}_norm_patch_spatial_mean" not in m.files]
+        missing_spatial_sample_reps = [
+            rep for rep in reps if sample_idx_changed or f"{rep}_norm_patch_spatial_sample" not in m.files
+        ]
+        need_backfill_spatial = len(missing_spatial_mean_reps) > 0 or len(missing_spatial_sample_reps) > 0
+        need_save_summary = refit_powerlaw or sample_idx_changed or ("norm_sample_idx" not in summary)
+        need_save_metrics = (
+            refit_powerlaw or len(missing_img_max_reps) > 0 or need_backfill_spatial
+        )
+        npz_data: dict[str, np.ndarray] = (
+            {k_name: np.asarray(m[k_name]) for k_name in m.files} if need_save_metrics else {}
+        )
         for rep in reps:
             norm_results[rep] = {k_name: np.asarray(m[f"{rep}_norm_{k_name}"]) for k_name in norm_keys}
             if f"{rep}_norm_patch_img_max_mean" in m.files:
                 norm_results[rep]["patch_img_max_mean"] = np.asarray(m[f"{rep}_norm_patch_img_max_mean"])
+            if f"{rep}_norm_patch_spatial_mean" in m.files:
+                norm_results[rep]["patch_spatial_mean"] = np.asarray(m[f"{rep}_norm_patch_spatial_mean"])
+            if (not sample_idx_changed) and (f"{rep}_norm_patch_spatial_sample" in m.files):
+                norm_results[rep]["patch_spatial_sample"] = np.asarray(m[f"{rep}_norm_patch_spatial_sample"])
             if is_ttr:
                 for reg_k in reg_norm_keys:
                     norm_results[rep][reg_k] = np.asarray(m[f"{rep}_norm_{reg_k}"])
@@ -1809,6 +1940,26 @@ def replot_from_run(
             norm_results[rep]["patch_img_max_mean"] = patch_img_max_mean
             npz_data[f"{rep}_norm_patch_img_max_mean"] = patch_img_max_mean
 
+    if need_backfill_spatial:
+        features_dir = Path(summary["features_dir"])
+        backfill_reps = sorted(set(missing_spatial_mean_reps) | set(missing_spatial_sample_reps))
+        print(
+            f"Backfilling patch norm spatial heatmaps (sample_idx={target_sample_idx}) for {backfill_reps} "
+            f"in '{run_dir}' from '{features_dir}'..."
+        )
+        for rep in backfill_reps:
+            sp_maps = compute_patch_norm_spatial_maps(
+                patch_norm_path=features_dir / f"patch_norm_{rep}.npy",
+                num_layers=num_layers,
+                grid_size=grid_size,
+                sample_idx=target_sample_idx,
+            )
+            norm_results[rep]["patch_spatial_mean"] = sp_maps["patch_spatial_mean"]
+            norm_results[rep]["patch_spatial_sample"] = sp_maps["patch_spatial_sample"]
+            npz_data[f"{rep}_norm_patch_spatial_mean"] = sp_maps["patch_spatial_mean"]
+            npz_data[f"{rep}_norm_patch_spatial_sample"] = sp_maps["patch_spatial_sample"]
+        summary["norm_sample_idx"] = int(target_sample_idx)
+
     if refit_powerlaw:
         print(
             f"Refitting power-law alpha and R^2 in '{run_dir}' "
@@ -1841,17 +1992,22 @@ def replot_from_run(
         summary["spectrum_fit_max_rank"] = spectrum_fit_max_rank
         summary["spectrum_rel_tol"] = spectrum_rel_tol
 
-    if need_save_metrics:
+    if need_save_summary:
+        summary["norm_sample_idx"] = int(target_sample_idx)
+
+    if need_save_metrics or need_save_summary:
         tmp_metrics_path = run_dir / "metrics.tmp.npz"
         tmp_summary_path = run_dir / "summary.tmp.json"
         try:
-            np.savez_compressed(tmp_metrics_path, **npz_data)
-            if refit_powerlaw:
+            if need_save_metrics:
+                np.savez_compressed(tmp_metrics_path, **npz_data)
+            if need_save_summary:
                 with tmp_summary_path.open("w", encoding="utf-8") as f:
                     json.dump(summary, f, indent=2, sort_keys=True)
                     f.write("\n")
-            os.replace(tmp_metrics_path, metrics_path)
-            if refit_powerlaw:
+            if need_save_metrics:
+                os.replace(tmp_metrics_path, metrics_path)
+            if need_save_summary:
                 os.replace(tmp_summary_path, summary_path)
         except Exception as exc:
             print(f"Error saving updated metrics to '{run_dir}': {exc}")
@@ -1881,6 +2037,7 @@ def replot_from_run(
         num_heads=num_heads,
         num_patches=num_patches,
         title_prefix=title_prefix,
+        norm_sample_idx=target_sample_idx,
         cls_reg_cka_results=cls_reg_cka_results,
         cls_reg_cos_results=cls_reg_cos_results,
         attn_reg_stats=attn_reg_stats,
@@ -1911,6 +2068,7 @@ def analyze_features(
     seed: int = DEFAULT_SEED,
     overwrite: bool = False,
     ttr: bool = False,
+    norm_sample_idx: int = DEFAULT_NORM_SAMPLE_IDX,
 ) -> Path:
     """Compute all 10 layer-wise metrics across hook points and save metrics.npz, summary.json, and plots."""
     if not features_dir.is_dir():
@@ -1946,6 +2104,10 @@ def analyze_features(
     num_heads = int(manifest["num_heads"])
     num_patches = int(manifest["num_patches"])
     grid_size = math.isqrt(num_patches)
+    if norm_sample_idx < 0 or norm_sample_idx >= num_samples:
+        raise IndexError(
+            f"norm_sample_idx={norm_sample_idx} out of bounds for num_samples={num_samples} in '{features_dir}'."
+        )
 
     resolved_run_name = run_name if run_name is not None else f"{dataset_name}_{model_name}"
     run_dir = output_dir / resolved_run_name
@@ -1990,6 +2152,8 @@ def analyze_features(
                 cls_norm_path=features_dir / f"cls_norm_{rep}.npy",
                 patch_norm_path=features_dir / f"patch_norm_{rep}.npy",
                 num_layers=num_layers,
+                grid_size=grid_size,
+                sample_idx=norm_sample_idx,
                 reg_norm_path=(features_dir / f"reg_norm_{rep}.npy") if ttr else None,
             )
             norm_results[rep] = norm_stats
@@ -2162,6 +2326,7 @@ def analyze_features(
             num_heads=num_heads,
             num_patches=num_patches,
             title_prefix=title_prefix,
+            norm_sample_idx=norm_sample_idx,
             cls_reg_cka_results=cls_reg_cka_results,
             cls_reg_cos_results=cls_reg_cos_results,
             attn_reg_stats=attn_reg_stats,
@@ -2184,6 +2349,7 @@ def analyze_features(
             "representations": reps,
             "token_types": toks,
             "ttr": bool(ttr),
+            "norm_sample_idx": int(norm_sample_idx),
             "metric_norm": metric_norm,
             "knn_ks": ks,
             "id_samples": min(id_samples, num_samples),
@@ -2350,6 +2516,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="With --replot-dir, refit powerlaw_alpha and powerlaw_r2 from saved eigvals and update metrics.npz/summary.json.",
     )
     parser.add_argument(
+        "--norm-sample-idx",
+        type=int,
+        default=None,
+        help=(
+            f"0-based sample index for single-image patch norm heatmaps (01c_...). "
+            f"Default: {DEFAULT_NORM_SAMPLE_IDX} with --features-dir, or saved/0 with --replot-dir."
+        ),
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=DEFAULT_SEED,
@@ -2373,6 +2548,7 @@ def main() -> None:
             spectrum_fit_min_rank=args.spectrum_fit_min_rank,
             spectrum_fit_max_rank=args.spectrum_fit_max_rank,
             spectrum_rel_tol=args.spectrum_rel_tol,
+            norm_sample_idx=args.norm_sample_idx,
         )
         return
     analyze_features(
@@ -2392,6 +2568,9 @@ def main() -> None:
         seed=args.seed,
         overwrite=args.overwrite,
         ttr=args.ttr,
+        norm_sample_idx=(
+            args.norm_sample_idx if args.norm_sample_idx is not None else DEFAULT_NORM_SAMPLE_IDX
+        ),
     )
 
 
