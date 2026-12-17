@@ -78,7 +78,8 @@ VARIANT_MARKERS: dict[str, str] = {
     "pca_soft_whitening": "X",
 }
 TOKEN_TYPES: tuple[str, str] = ("cls", "patch_mean")
-TOKEN_LABELS: dict[str, str] = {"cls": "CLS Token", "patch_mean": "Mean Patch Token"}
+ALL_TOKEN_TYPES: tuple[str, str, str] = ("cls", "patch_mean", "reg")
+TOKEN_LABELS: dict[str, str] = {"cls": "CLS Token", "patch_mean": "Mean Patch Token", "reg": "REG Token"}
 GEOMETRY_METRICS: tuple[str, str, str] = ("anisotropy", "powerlaw_alpha", "effective_rank")
 
 
@@ -261,6 +262,7 @@ def _summarize_rep_results(
     rep_results: dict[str, dict[str, np.ndarray]],
     ks: list[int],
     shots: list[int],
+    image_rep_names: tuple[str, ...] | list[str] = ed.IMAGE_REP_NAMES,
 ) -> dict[str, Any]:
     """Build per-rep summary dict matching eval_downstream.py schema."""
     return {
@@ -288,7 +290,7 @@ def _summarize_rep_results(
                 for s in shots
             },
         }
-        for img_rep in ed.IMAGE_REP_NAMES
+        for img_rep in image_rep_names
     }
 
 
@@ -307,14 +309,19 @@ def _combine_split_tuple(
     cls_tuple: tuple[torch.Tensor, ...],
     patch_tuple: tuple[torch.Tensor, ...],
     img_rep: str,
+    reg_tuple: tuple[torch.Tensor, ...] | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    """Select CLS, Mean Patch, or concatenated (N, 2*D) tensors from per-token tuples."""
+    """Select CLS, Mean Patch, concatenated (N, 2*D), or REG tensors from per-token tuples."""
     if img_rep == "cls":
         return cls_tuple
     if img_rep == "patch_mean":
         return patch_tuple
     if img_rep == "cls_patch_concat":
         return tuple(torch.cat([c, p], dim=-1) for c, p in zip(cls_tuple, patch_tuple))
+    if img_rep == "reg":
+        if reg_tuple is None:
+            raise ValueError("reg_tuple must be provided when combining image_rep='reg'.")
+        return reg_tuple
     raise ValueError(f"Unsupported image_rep '{img_rep}'.")
 
 
@@ -329,6 +336,7 @@ def _plot_anisotropy_by_variant(
     variants: list[str],
     num_layers: int,
     title_prefix: str,
+    token_types: tuple[str, ...] | list[str] = TOKEN_TYPES,
 ) -> None:
     """Plot test-set anisotropy, power-law exponent alpha, and effective rank across variants."""
     layers = np.arange(1, num_layers + 1)
@@ -338,10 +346,11 @@ def _plot_anisotropy_by_variant(
         ("effective_rank", "Effective Rank (Roy–Vetterli)", "Effective Rank", None),
     )
     n_rows = len(row_specs)
-    fig, axes = plt.subplots(n_rows, len(TOKEN_TYPES), figsize=(13.0, 3.75 * n_rows), squeeze=False, sharex=True)
+    n_cols = len(token_types)
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(6.3 * n_cols, 3.75 * n_rows), squeeze=False, sharex=True)
 
     for r_idx, (metric_key, metric_title, ylabel, ylim) in enumerate(row_specs):
-        for c_idx, tok in enumerate(TOKEN_TYPES):
+        for c_idx, tok in enumerate(token_types):
             ax = axes[r_idx, c_idx]
             for v in variants:
                 vals = geometry_by_variant[v][tok][metric_key]
@@ -381,6 +390,7 @@ def _plot_ablation_curves_classification(
     shots: list[int],
     num_layers: int,
     title_prefix: str,
+    image_rep_names: tuple[str, ...] | list[str] = ed.IMAGE_REP_NAMES,
 ) -> None:
     """Plot layer-wise curves across variants for Accuracy, Weighted F1, or Tail-Class F1."""
     layers = np.arange(1, num_layers + 1)
@@ -395,11 +405,11 @@ def _plot_ablation_curves_classification(
         + [(f"{s}-Shot", f"fewshot_{s}_{score_type}_mean", False) for s in shots]
     )
 
-    n_rows = len(ed.IMAGE_REP_NAMES)
+    n_rows = len(image_rep_names)
     n_cols = len(tasks)
     fig, axes = plt.subplots(n_rows, n_cols, figsize=(4.1 * n_cols, 3.6 * n_rows), squeeze=False, sharex=True)
 
-    for r_idx, img_rep in enumerate(ed.IMAGE_REP_NAMES):
+    for r_idx, img_rep in enumerate(image_rep_names):
         for c_idx, (t_label, metric_key, is_trained) in enumerate(tasks):
             ax = axes[r_idx, c_idx]
             active_variants = [v for v in variants if (not is_trained or v in TRAINED_PROBE_VARIANT_SET)]
@@ -443,11 +453,12 @@ def _plot_ablation_curves_retrieval(
     ret_ks: list[int],
     num_layers: int,
     title_prefix: str,
+    image_rep_names: tuple[str, ...] | list[str] = ed.IMAGE_REP_NAMES,
 ) -> None:
     """Plot layer-wise k-NN retrieval Precision@k and Recall@k curves across variants."""
     layers = np.arange(1, num_layers + 1)
     row_specs: list[tuple[str, str, str]] = []
-    for img_rep in ed.IMAGE_REP_NAMES:
+    for img_rep in image_rep_names:
         row_specs.append((img_rep, "ret_p", "Precision@k"))
         row_specs.append((img_rep, "ret_r", "Recall@k"))
 
@@ -497,6 +508,7 @@ def _plot_ablation_delta_heatmap(
     shots: list[int],
     num_layers: int,
     title_prefix: str,
+    image_rep_names: tuple[str, ...] | list[str] = ed.IMAGE_REP_NAMES,
 ) -> None:
     """Plot heatmaps of (variant - raw) score delta at Best Layer and Final Layer per image rep."""
     if "raw" not in results_by_variant:
@@ -519,7 +531,7 @@ def _plot_ablation_delta_heatmap(
             + [(f"{s}-Shot", f"fewshot_{s}_{score_type}_mean", False) for s in shots]
         )
 
-    n_rows = len(ed.IMAGE_REP_NAMES)
+    n_rows = len(image_rep_names)
     n_v = len(non_raw)
     n_t = len(tasks)
     fig, axes = plt.subplots(n_rows, 2, figsize=(max(13.0, 1.8 * n_t + 3.0), 3.2 * n_rows), squeeze=False)
@@ -529,7 +541,7 @@ def _plot_ablation_delta_heatmap(
     row_labels = [VARIANT_LABELS[v] for v in non_raw]
     col_labels = [lbl for lbl, _, _ in tasks] + ["Mean"]
 
-    for r_idx, img_rep in enumerate(ed.IMAGE_REP_NAMES):
+    for r_idx, img_rep in enumerate(image_rep_names):
         delta_best = np.full((n_v, n_t + 1), np.nan, dtype=np.float64)
         delta_last = np.full((n_v, n_t + 1), np.nan, dtype=np.float64)
 
@@ -591,6 +603,8 @@ def _render_comparison_plots(
     shots: list[int],
     num_layers: int,
     title_prefix: str,
+    token_types: tuple[str, ...] | list[str] = TOKEN_TYPES,
+    image_rep_names: tuple[str, ...] | list[str] = ed.IMAGE_REP_NAMES,
 ) -> None:
     """Render all cross-ablation comparison plots for one hook point."""
     comp_dir.mkdir(parents=True, exist_ok=True)
@@ -600,6 +614,7 @@ def _render_comparison_plots(
         variants=variants,
         num_layers=num_layers,
         title_prefix=title_prefix,
+        token_types=token_types,
     )
     for sc in ("accuracy", "weighted_f1", "tail_f1"):
         _plot_ablation_curves_classification(
@@ -611,6 +626,7 @@ def _render_comparison_plots(
             shots=shots,
             num_layers=num_layers,
             title_prefix=title_prefix,
+            image_rep_names=image_rep_names,
         )
     _plot_ablation_curves_retrieval(
         comp_dir / f"{prefix}02_ablation_curves_retrieval.png",
@@ -619,6 +635,7 @@ def _render_comparison_plots(
         ret_ks=ret_ks,
         num_layers=num_layers,
         title_prefix=title_prefix,
+        image_rep_names=image_rep_names,
     )
     if "raw" in results_by_variant and len(variants) > 1:
         for sc in ("accuracy", "weighted_f1", "tail_f1", "retrieval"):
@@ -632,6 +649,7 @@ def _render_comparison_plots(
                 shots=shots,
                 num_layers=num_layers,
                 title_prefix=title_prefix,
+                image_rep_names=image_rep_names,
             )
 
 
@@ -652,6 +670,8 @@ def _format_ablation_report(
     whitening_eps: float,
     std_eps: float,
     pca_dim: int = DEFAULT_PCA_DIM,
+    token_types: tuple[str, ...] | list[str] = TOKEN_TYPES,
+    image_rep_names: tuple[str, ...] | list[str] = ed.IMAGE_REP_NAMES,
 ) -> str:
     """Build concise side-by-side text report across ablation variants."""
     lines: list[str] = [
@@ -672,7 +692,7 @@ def _format_ablation_report(
             ("effective_rank", "Test Set Effective Rank Summary"),
         ):
             lines.append(f"{m_title} (Mean / L{prev_l} / L{num_layers}):")
-            for tok in TOKEN_TYPES:
+            for tok in token_types:
                 parts = []
                 for v in variants:
                     arr = geometry_all[rep][v][tok][m_key]
@@ -688,7 +708,7 @@ def _format_ablation_report(
             )
             lines.append("")
             lines.append(f"--- {sc_title} (Best Layer / Best Score [Last Layer L{num_layers}]) ---")
-            for img_rep in ed.IMAGE_REP_NAMES:
+            for img_rep in image_rep_names:
                 lines.append(f"  [{img_rep}]")
                 hdr = f"  {'Variant':<18} " + " ".join(f"{t_lbl:>18}" for t_lbl, _, _ in tasks)
                 lines.append(hdr)
@@ -709,7 +729,7 @@ def _format_ablation_report(
         ret_tasks = [(f"P@{k}", f"ret_p_{k}") for k in ret_ks] + [(f"R@{k}", f"ret_r_{k}") for k in ret_ks]
         lines.append("")
         lines.append(f"--- k-NN Retrieval (Best Layer / Best Score [Last Layer L{num_layers}]) ---")
-        for img_rep in ed.IMAGE_REP_NAMES:
+        for img_rep in image_rep_names:
             lines.append(f"  [{img_rep}]")
             hdr = f"  {'Variant':<18} " + " ".join(f"{t_lbl:>16}" for t_lbl, _ in ret_tasks)
             lines.append(hdr)
@@ -739,6 +759,7 @@ def _backfill_geometry_metrics(
     variants: list[str],
     num_layers: int,
     hparams: dict[str, Any],
+    token_types: tuple[str, ...] | list[str] = TOKEN_TYPES,
 ) -> dict[str, dict[str, dict[str, dict[str, np.ndarray]]]]:
     """Recompute test-set geometry curves (anisotropy, powerlaw_alpha, effective_rank) from saved features."""
     if not features_dir.is_dir():
@@ -748,12 +769,13 @@ def _backfill_geometry_metrics(
     whitening_eps = float(hparams["whitening_eps"])
     std_eps = float(hparams["std_eps"])
     pca_dim = int(hparams["pca_dim"]) if "pca_dim" in hparams else DEFAULT_PCA_DIM
+    has_reg = "reg" in token_types
 
     geometry_all: dict[str, dict[str, dict[str, dict[str, np.ndarray]]]] = {
         rep: {
             v: {
                 tok: {mk: np.empty(num_layers, dtype=np.float64) for mk in GEOMETRY_METRICS}
-                for tok in TOKEN_TYPES
+                for tok in token_types
             }
             for v in variants
         }
@@ -763,12 +785,18 @@ def _backfill_geometry_metrics(
     for rep in reps:
         cls_mm = np.load(features_dir / f"cls_{rep}.npy", mmap_mode="r")
         patch_mm = np.load(features_dir / f"patch_mean_{rep}.npy", mmap_mode="r")
+        reg_mm = np.load(features_dir / f"reg_{rep}.npy", mmap_mode="r") if has_reg else None
         try:
             for layer_idx in range(num_layers):
                 cls_all = np.array(cls_mm[:, layer_idx, :], dtype=np.float32, copy=True)
                 patch_all = np.array(patch_mm[:, layer_idx, :], dtype=np.float32, copy=True)
+                tok_arrays: list[tuple[str, np.ndarray]] = [("cls", cls_all), ("patch_mean", patch_all)]
+                if has_reg:
+                    assert reg_mm is not None
+                    reg_all = np.array(reg_mm[:, layer_idx, 0, :], dtype=np.float32, copy=True)
+                    tok_arrays.append(("reg", reg_all))
                 for v in variants:
-                    for tok, arr_all in (("cls", cls_all), ("patch_mean", patch_all)):
+                    for tok, arr_all in tok_arrays:
                         _, [te_cos_np] = fit_apply_single_token(
                             arr_all[train_idx],
                             [arr_all[test_idx]],
@@ -786,6 +814,8 @@ def _backfill_geometry_metrics(
         finally:
             del cls_mm
             del patch_mm
+            if reg_mm is not None:
+                del reg_mm
 
     return geometry_all
 
@@ -812,6 +842,10 @@ def replot_ablation_run(ablation_dir: Path) -> Path:
     shots = [int(s) for s in fewshot_cfg["shots"]]
     fewshot_seeds = int(fewshot_cfg["num_seeds"])
     num_layers = int(ab_sum["num_layers"])
+
+    is_ttr = ("ttr" in ab_sum and bool(ab_sum["ttr"]))
+    token_types = list(ALL_TOKEN_TYPES) if is_ttr else list(TOKEN_TYPES)
+    image_reps = list(ed.ALL_IMAGE_REP_NAMES) if is_ttr else list(ed.IMAGE_REP_NAMES)
 
     results_all: dict[str, dict[str, dict[str, dict[str, np.ndarray]]]] = {r: {} for r in reps}
     geometry_all: dict[str, dict[str, dict[str, dict[str, np.ndarray]]]] = {r: {} for r in reps}
@@ -843,10 +877,10 @@ def replot_ablation_run(ablation_dir: Path) -> Path:
                             "powerlaw_alpha": np.asarray(pp["test_powerlaw_alpha"][rep][tok], dtype=np.float64),
                             "effective_rank": np.asarray(pp["test_effective_rank"][rep][tok], dtype=np.float64),
                         }
-                        for tok in TOKEN_TYPES
+                        for tok in token_types
                     }
                 results_all[rep][v] = {}
-                for img_rep in ed.IMAGE_REP_NAMES:
+                for img_rep in image_reps:
                     key_prefix = f"{rep}_{img_rep}_"
                     results_all[rep][v][img_rep] = {
                         k_name[len(key_prefix) :]: np.asarray(m[k_name])
@@ -866,20 +900,21 @@ def replot_ablation_run(ablation_dir: Path) -> Path:
             variants=variants,
             num_layers=num_layers,
             hparams=hparams,
+            token_types=token_types,
         )
         for v in variants:
             v_dir = ablation_dir / v
             v_sum = variant_summaries[v]
             v_sum["postprocess"]["test_anisotropy"] = {
-                rep: {tok: geometry_all[rep][v][tok]["anisotropy"].tolist() for tok in TOKEN_TYPES}
+                rep: {tok: geometry_all[rep][v][tok]["anisotropy"].tolist() for tok in token_types}
                 for rep in reps
             }
             v_sum["postprocess"]["test_powerlaw_alpha"] = {
-                rep: {tok: geometry_all[rep][v][tok]["powerlaw_alpha"].tolist() for tok in TOKEN_TYPES}
+                rep: {tok: geometry_all[rep][v][tok]["powerlaw_alpha"].tolist() for tok in token_types}
                 for rep in reps
             }
             v_sum["postprocess"]["test_effective_rank"] = {
-                rep: {tok: geometry_all[rep][v][tok]["effective_rank"].tolist() for tok in TOKEN_TYPES}
+                rep: {tok: geometry_all[rep][v][tok]["effective_rank"].tolist() for tok in token_types}
                 for rep in reps
             }
             tmp_v = v_dir / "summary.tmp.json"
@@ -889,19 +924,19 @@ def replot_ablation_run(ablation_dir: Path) -> Path:
             os.replace(tmp_v, v_dir / "summary.json")
 
         ab_sum["test_anisotropy"] = {
-            rep: {v: {tok: geometry_all[rep][v][tok]["anisotropy"].tolist() for tok in TOKEN_TYPES} for v in variants}
+            rep: {v: {tok: geometry_all[rep][v][tok]["anisotropy"].tolist() for tok in token_types} for v in variants}
             for rep in reps
         }
         ab_sum["test_powerlaw_alpha"] = {
             rep: {
-                v: {tok: geometry_all[rep][v][tok]["powerlaw_alpha"].tolist() for tok in TOKEN_TYPES}
+                v: {tok: geometry_all[rep][v][tok]["powerlaw_alpha"].tolist() for tok in token_types}
                 for v in variants
             }
             for rep in reps
         }
         ab_sum["test_effective_rank"] = {
             rep: {
-                v: {tok: geometry_all[rep][v][tok]["effective_rank"].tolist() for tok in TOKEN_TYPES}
+                v: {tok: geometry_all[rep][v][tok]["effective_rank"].tolist() for tok in token_types}
                 for v in variants
             }
             for rep in reps
@@ -929,6 +964,8 @@ def replot_ablation_run(ablation_dir: Path) -> Path:
             whitening_eps=float(hparams["whitening_eps"]),
             std_eps=float(hparams["std_eps"]),
             pca_dim=int(hparams["pca_dim"]) if "pca_dim" in hparams else DEFAULT_PCA_DIM,
+            token_types=token_types,
+            image_rep_names=image_reps,
         )
         tmp_rep = ablation_dir / "ablation_report.tmp.txt"
         tmp_rep.write_text(report_text, encoding="utf-8")
@@ -951,6 +988,8 @@ def replot_ablation_run(ablation_dir: Path) -> Path:
             shots=shots,
             num_layers=num_layers,
             title_prefix=title_prefix,
+            token_types=token_types,
+            image_rep_names=image_reps,
         )
 
     print(f"Replot complete in '{ablation_dir}'.")
@@ -987,6 +1026,7 @@ def run_ablation(
     knn_batch_size: int = ed.DEFAULT_KNN_BATCH_SIZE,
     seed: int = ed.DEFAULT_SEED,
     overwrite: bool = False,
+    ttr: bool = False,
 ) -> Path:
     """Run individual-mode anisotropy post-processing ablations and save per-variant & comparison outputs."""
     if not features_dir.is_dir():
@@ -998,6 +1038,8 @@ def run_ablation(
     for rep in reps:
         if rep not in ed.REPRESENTATION_NAMES:
             raise ValueError(f"Unsupported representation '{rep}'. Expected {ed.REPRESENTATION_NAMES}.")
+    token_types = list(ALL_TOKEN_TYPES) if ttr else list(TOKEN_TYPES)
+    image_reps = list(ed.ALL_IMAGE_REP_NAMES) if ttr else list(ed.IMAGE_REP_NAMES)
 
     resolved_variants = list(ABLATION_VARIANTS) if variants is None else list(dict.fromkeys(variants))
     if not resolved_variants:
@@ -1020,6 +1062,7 @@ def run_ablation(
     num_samples = int(manifest["num_samples"])
     num_layers = int(manifest["num_layers"])
     embed_dim = int(manifest["embed_dim"])
+    arrays_meta = manifest["arrays"]
 
     resolved_meta_path = meta_path if meta_path is not None else Path(manifest["dataset_dir"]) / "meta.npz"
     labels, class_names, groups, group_key, resolved_label_key, default_label_key = ed.load_labels_and_groups(
@@ -1042,6 +1085,23 @@ def run_ablation(
                     )
             finally:
                 del arr
+
+        if ttr:
+            reg_key = f"reg_{rep}"
+            if reg_key not in arrays_meta:
+                raise KeyError(f"Manifest 'arrays' in '{features_dir}' is missing '{reg_key}' required by --ttr.")
+            reg_path = features_dir / f"{reg_key}.npy"
+            if not reg_path.is_file():
+                raise FileNotFoundError(f"Missing required TTR register array '{reg_path}'.")
+            reg_arr = np.load(reg_path, mmap_mode="r")
+            try:
+                expected_reg_shape = (num_samples, num_layers, 1, embed_dim)
+                if reg_arr.shape != expected_reg_shape:
+                    raise ValueError(
+                        f"Array '{reg_path}' has shape {reg_arr.shape}, expected {expected_reg_shape}."
+                    )
+            finally:
+                del reg_arr
 
     train_idx, test_idx, train_fit_idx, val_idx = ed.make_leak_free_splits(labels, groups, seed=seed)
     y_train_full = labels[train_idx]
@@ -1076,7 +1136,7 @@ def run_ablation(
     print(
         f"Running anisotropy post-processing ablation on '{dataset_name}' / '{model_name}' "
         f"(N={num_samples}, L={num_layers}, D={embed_dim}, C={num_classes}, label_key={resolved_label_key}, "
-        f"variants={resolved_variants}) -> '{ablation_dir}' [device={device}]"
+        f"ttr={ttr}, variants={resolved_variants}) -> '{ablation_dir}' [device={device}]"
     )
 
     need_raw_trained = (
@@ -1092,7 +1152,7 @@ def run_ablation(
         rep: {
             v: {
                 tok: {mk: np.empty(num_layers, dtype=np.float64) for mk in GEOMETRY_METRICS}
-                for tok in TOKEN_TYPES
+                for tok in token_types
             }
             for v in resolved_variants
         }
@@ -1120,10 +1180,11 @@ def run_ablation(
         for rep in reps:
             cls_mm = np.load(features_dir / f"cls_{rep}.npy", mmap_mode="r")
             patch_mm = np.load(features_dir / f"patch_mean_{rep}.npy", mmap_mode="r")
+            reg_mm = np.load(features_dir / f"reg_{rep}.npy", mmap_mode="r") if ttr else None
 
             raw_trained_cache: dict[str, dict[str, np.ndarray]] = {}
             if need_raw_trained:
-                for img_rep in ed.IMAGE_REP_NAMES:
+                for img_rep in image_reps:
                     raw_trained_cache[img_rep] = _allocate_rep_metrics(
                         num_layers=num_layers,
                         num_classes=num_classes,
@@ -1134,7 +1195,7 @@ def run_ablation(
                     )
 
             for v in resolved_variants:
-                for img_rep in ed.IMAGE_REP_NAMES:
+                for img_rep in image_reps:
                     results_all[rep][v][img_rep] = _allocate_rep_metrics(
                         num_layers=num_layers,
                         num_classes=num_classes,
@@ -1149,6 +1210,7 @@ def run_ablation(
                     print(f"  [rep={rep}] Layer {layer_idx + 1}/{num_layers}...")
                     cls_all = np.array(cls_mm[:, layer_idx, :], dtype=np.float32, copy=True)
                     patch_all = np.array(patch_mm[:, layer_idx, :], dtype=np.float32, copy=True)
+                    tok_arrays: list[tuple[str, np.ndarray]] = [("cls", cls_all), ("patch_mean", patch_all)]
 
                     tok_raw = {
                         "cls": {
@@ -1164,10 +1226,30 @@ def run_ablation(
                             "va": torch.from_numpy(patch_all[val_idx]),
                         },
                     }
+                    if ttr:
+                        assert reg_mm is not None
+                        reg_all = np.array(reg_mm[:, layer_idx, 0, :], dtype=np.float32, copy=True)
+                        tok_arrays.append(("reg", reg_all))
+                        tok_raw["reg"] = {
+                            "tr_full": torch.from_numpy(reg_all[train_idx]),
+                            "te": torch.from_numpy(reg_all[test_idx]),
+                            "tr_fit": torch.from_numpy(reg_all[train_fit_idx]),
+                            "va": torch.from_numpy(reg_all[val_idx]),
+                        }
 
                     # Evaluate shared raw z-scored Linear/MLP baseline once per layer if needed
                     if need_raw_trained:
-                        for img_rep in ed.IMAGE_REP_NAMES:
+                        raw_reg_tuple = (
+                            (
+                                tok_raw["reg"]["tr_full"],
+                                tok_raw["reg"]["te"],
+                                tok_raw["reg"]["tr_fit"],
+                                tok_raw["reg"]["va"],
+                            )
+                            if ttr
+                            else None
+                        )
+                        for img_rep in image_reps:
                             x_tr_f, x_te_r, x_tr_fit, x_va_r = _combine_split_tuple(
                                 (
                                     tok_raw["cls"]["tr_full"],
@@ -1182,6 +1264,7 @@ def run_ablation(
                                     tok_raw["patch_mean"]["va"],
                                 ),
                                 img_rep=img_rep,
+                                reg_tuple=raw_reg_tuple,
                             )
                             lin_m = ed.evaluate_linear_probe(
                                 x_train_fit=x_tr_fit,
@@ -1235,7 +1318,7 @@ def run_ablation(
                         trained_fit_tok: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
                         trained_full_tok: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
-                        for tok, arr_all in (("cls", cls_all), ("patch_mean", patch_all)):
+                        for tok, arr_all in tok_arrays:
                             tr_cos_np, [te_cos_np] = fit_apply_single_token(
                                 arr_all[train_idx],
                                 [arr_all[test_idx]],
@@ -1286,10 +1369,13 @@ def run_ablation(
                                 )
 
                         eff_embed_dim = int(cos_tok["cls"][0].shape[1])
-                        for img_rep in ed.IMAGE_REP_NAMES:
+                        for img_rep in image_reps:
                             res_v = results_all[rep][v][img_rep]
                             x_tr_cos, x_te_cos = _combine_split_tuple(
-                                cos_tok["cls"], cos_tok["patch_mean"], img_rep=img_rep
+                                cos_tok["cls"],
+                                cos_tok["patch_mean"],
+                                img_rep=img_rep,
+                                reg_tuple=cos_tok["reg"] if ttr else None,
                             )
 
                             knn_ret = ed.evaluate_knn_and_retrieval(
@@ -1346,10 +1432,16 @@ def run_ablation(
 
                             if v in ("abtt", "soft_whitening", "pca_truncation", "pca_soft_whitening"):
                                 x_fit_p, x_va_p, x_te_fit_p = _combine_split_tuple(
-                                    trained_fit_tok["cls"], trained_fit_tok["patch_mean"], img_rep=img_rep
+                                    trained_fit_tok["cls"],
+                                    trained_fit_tok["patch_mean"],
+                                    img_rep=img_rep,
+                                    reg_tuple=trained_fit_tok["reg"] if ttr else None,
                                 )
                                 x_full_p, x_te_full_p = _combine_split_tuple(
-                                    trained_full_tok["cls"], trained_full_tok["patch_mean"], img_rep=img_rep
+                                    trained_full_tok["cls"],
+                                    trained_full_tok["patch_mean"],
+                                    img_rep=img_rep,
+                                    reg_tuple=trained_full_tok["reg"] if ttr else None,
                                 )
                                 lin_m = ed.evaluate_linear_probe(
                                     x_train_fit=x_fit_p,
@@ -1398,7 +1490,7 @@ def run_ablation(
 
                 # Fill reused raw trained probes + store variant npz payloads
                 for v in resolved_variants:
-                    for img_rep in ed.IMAGE_REP_NAMES:
+                    for img_rep in image_reps:
                         if v in ("raw", "centering", "standardization"):
                             _copy_trained_probe_metrics(raw_trained_cache[img_rep], results_all[rep][v][img_rep])
                         for m_name, arr in results_all[rep][v][img_rep].items():
@@ -1406,6 +1498,8 @@ def run_ablation(
             finally:
                 del cls_mm
                 del patch_mm
+                if reg_mm is not None:
+                    del reg_mm
 
         # Save each variant's full downstream folder (compatible with eval_downstream / correlate / lodo)
         train_counts = np.bincount(y_train_full, minlength=num_classes)
@@ -1444,8 +1538,11 @@ def run_ablation(
                     num_layers=num_layers,
                     title_prefix=title_prefix,
                     include_trained_probes=include_trained,
+                    image_rep_names=image_reps,
                 )
-                v_summary_reps[rep] = _summarize_rep_results(results_all[rep][v], ks=ks, shots=shots)
+                v_summary_reps[rep] = _summarize_rep_results(
+                    results_all[rep][v], ks=ks, shots=shots, image_rep_names=image_reps
+                )
 
             v_summary: dict[str, Any] = {
                 "run_name": f"{resolved_run_name}/{v}",
@@ -1454,6 +1551,7 @@ def run_ablation(
                 "output_dir": str(v_dir),
                 "dataset_name": dataset_name,
                 "model_name": model_name,
+                "ttr": bool(ttr),
                 "label_key": resolved_label_key,
                 "group_key": group_key,
                 "num_samples": num_samples,
@@ -1470,7 +1568,7 @@ def run_ablation(
                 "rare_class_names": [class_names[i] for i in rare_class_indices.tolist()],
                 "train_class_counts": {class_names[i]: int(train_counts[i]) for i in range(num_classes)},
                 "representations": reps,
-                "image_representations": list(ed.IMAGE_REP_NAMES),
+                "image_representations": image_reps,
                 "knn_ks": ks,
                 "knn_temperature": knn_temperature,
                 "retrieval_ks": ret_ks,
@@ -1501,15 +1599,15 @@ def run_ablation(
                         else f"z_score_then_{v}"
                     ),
                     "test_anisotropy": {
-                        rep: {tok: geometry_all[rep][v][tok]["anisotropy"].tolist() for tok in TOKEN_TYPES}
+                        rep: {tok: geometry_all[rep][v][tok]["anisotropy"].tolist() for tok in token_types}
                         for rep in reps
                     },
                     "test_powerlaw_alpha": {
-                        rep: {tok: geometry_all[rep][v][tok]["powerlaw_alpha"].tolist() for tok in TOKEN_TYPES}
+                        rep: {tok: geometry_all[rep][v][tok]["powerlaw_alpha"].tolist() for tok in token_types}
                         for rep in reps
                     },
                     "test_effective_rank": {
-                        rep: {tok: geometry_all[rep][v][tok]["effective_rank"].tolist() for tok in TOKEN_TYPES}
+                        rep: {tok: geometry_all[rep][v][tok]["effective_rank"].tolist() for tok in token_types}
                         for rep in reps
                     },
                 },
@@ -1549,6 +1647,8 @@ def run_ablation(
                 shots=shots,
                 num_layers=num_layers,
                 title_prefix=title_prefix,
+                token_types=token_types,
+                image_rep_names=image_reps,
             )
 
         report_text = _format_ablation_report(
@@ -1568,6 +1668,8 @@ def run_ablation(
             whitening_eps=whitening_eps,
             std_eps=std_eps,
             pca_dim=pca_dim,
+            token_types=token_types,
+            image_rep_names=image_reps,
         )
         tmp_ab_report.write_text(report_text, encoding="utf-8")
 
@@ -1578,6 +1680,7 @@ def run_ablation(
             "output_dir": str(ablation_dir),
             "dataset_name": dataset_name,
             "model_name": model_name,
+            "ttr": bool(ttr),
             "label_key": resolved_label_key,
             "group_key": group_key,
             "num_samples": num_samples,
@@ -1587,6 +1690,8 @@ def run_ablation(
             "class_names": class_names,
             "rare_class_indices": rare_class_indices.tolist(),
             "representations": reps,
+            "token_types": token_types,
+            "image_representations": image_reps,
             "variants": resolved_variants,
             "trained_probe_variants": [v for v in resolved_variants if v in TRAINED_PROBE_VARIANT_SET],
             "reused_trained_probe_variants": [v for v in resolved_variants if v not in TRAINED_PROBE_VARIANT_SET],
@@ -1604,21 +1709,21 @@ def run_ablation(
             "created_at_utc": created_utc,
             "test_anisotropy": {
                 rep: {
-                    v: {tok: geometry_all[rep][v][tok]["anisotropy"].tolist() for tok in TOKEN_TYPES}
+                    v: {tok: geometry_all[rep][v][tok]["anisotropy"].tolist() for tok in token_types}
                     for v in resolved_variants
                 }
                 for rep in reps
             },
             "test_powerlaw_alpha": {
                 rep: {
-                    v: {tok: geometry_all[rep][v][tok]["powerlaw_alpha"].tolist() for tok in TOKEN_TYPES}
+                    v: {tok: geometry_all[rep][v][tok]["powerlaw_alpha"].tolist() for tok in token_types}
                     for v in resolved_variants
                 }
                 for rep in reps
             },
             "test_effective_rank": {
                 rep: {
-                    v: {tok: geometry_all[rep][v][tok]["effective_rank"].tolist() for tok in TOKEN_TYPES}
+                    v: {tok: geometry_all[rep][v][tok]["effective_rank"].tolist() for tok in token_types}
                     for v in resolved_variants
                 }
                 for rep in reps
@@ -1721,6 +1826,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rare-class-fraction", type=float, default=ed.DEFAULT_RARE_CLASS_FRACTION, help="Bottom fraction of classes treated as rare/tail (default: 0.25).")
     parser.add_argument("--knn-batch-size", type=int, default=ed.DEFAULT_KNN_BATCH_SIZE, help="Query batch size for k-NN cosine similarity.")
     parser.add_argument("--seed", type=int, default=ed.DEFAULT_SEED, help="Global random seed (default: 42).")
+    parser.add_argument(
+        "--ttr",
+        action="store_true",
+        help="Enable Test-Time Register mode: require reg_{rep}.npy in --features-dir and include REG in all ablations, reports, and plots.",
+    )
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing ablation output files if present.")
 
     args = parser.parse_args(argv)
@@ -1767,6 +1877,7 @@ def main() -> None:
         knn_batch_size=args.knn_batch_size,
         seed=args.seed,
         overwrite=args.overwrite,
+        ttr=args.ttr,
     )
 
 

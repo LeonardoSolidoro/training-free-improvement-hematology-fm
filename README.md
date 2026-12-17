@@ -115,6 +115,8 @@ Evaluate individual training-free anisotropy remedies (`raw`, `centering`, `abtt
 sbatch jobs/ablate_anisotropy_downstream.sbatch /p/project1/hai_1421/shared/group4/data/features/acevedo/dinobloom_l
 ```
 
+Pass `--ttr` on Test-Time Register feature directories to include `REG` across all ablation variants, spectral geometry summaries, comparison plots, and per-variant plots.
+
 ---
 
 ## 10. Test-Time Registers (TTR) Ablation
@@ -131,6 +133,12 @@ sbatch jobs/find_register_neurons.sbatch /p/project1/hai_1421/<user>/results/run
 
 ```bash
 sbatch jobs/extract_layerwise_ttr.sbatch /p/project1/hai_1421/<user>/results/runs/acevedo_dinobloom_l_register_neurons
+```
+
+   *Attention-weighted patch ablation (`_ttr_att`)*: replace uniform spatial patch averaging with head-averaged, patch-renormalized `CLS -> patch` attention weighting (with `REG` excluded), saving under `/p/project1/hai_1421/shared/group4/data/features/<dataset_name>/<model_name>_ttr_att/` using the same `patch_mean_{attn,ffn,block}.npy` filenames for zero-edit compatibility across `analyze_layerwise`, `eval_downstream`, `ablate_anisotropy_downstream`, and `lodo_layer_selection`:
+
+```bash
+sbatch jobs/extract_layerwise_ttr_att.sbatch /p/project1/hai_1421/<user>/results/runs/acevedo_dinobloom_l_register_neurons
 ```
 
 3. **Analyze & evaluate downstream performance** with `--ttr` (outputs save under `results/runs/<dataset_name>_<model_name>_ttr/` and `results/runs/<dataset_name>_<model_name>_ttr_downstream/`):
@@ -172,6 +180,7 @@ python src/lodo_layer_selection.py \
 │   ├── eval_downstream.sbatch
 │   ├── extract_layerwise.sbatch
 │   ├── extract_layerwise_ttr.sbatch
+│   ├── extract_layerwise_ttr_att.sbatch
 │   ├── find_register_neurons.sbatch
 │   ├── job_template.sbatch
 │   └── preprocess_dataset.sbatch
@@ -186,6 +195,7 @@ python src/lodo_layer_selection.py \
 │   ├── eval_downstream.py
 │   ├── extract_layerwise.py
 │   ├── extract_layerwise_ttr.py
+│   ├── extract_layerwise_ttr_att.py
 │   ├── find_register_neurons.py
 │   └── lodo_layer_selection.py
 ├── README.md
