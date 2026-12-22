@@ -23,9 +23,11 @@ import torch.nn.functional as F
 
 DEFAULT_OUTPUT_ROOT = Path("/p/project1/hai_1421/solidoro1/results/runs")
 REPRESENTATION_NAMES: tuple[str, str, str] = ("attn", "ffn", "block")
-TOKEN_TYPES: tuple[str, str] = ("cls", "patch_mean")
+BASE_FILE_TOKEN_TYPES: tuple[str, str] = ("cls", "patch_mean")
+CONCAT_TOKEN_TYPE: str = "cls_patch_concat"
+TOKEN_TYPES: tuple[str, str, str] = ("cls", "patch_mean", "cls_patch_concat")
 TTR_TOKEN_TYPE: str = "reg"
-ALL_TOKEN_TYPES: tuple[str, str, str] = ("cls", "patch_mean", "reg")
+ALL_TOKEN_TYPES: tuple[str, str, str, str] = ("cls", "patch_mean", "cls_patch_concat", "reg")
 METRIC_NORMS: tuple[str, str] = ("l2", "layernorm")
 
 DEFAULT_KNN_KS: tuple[int, int] = (2, 20)
@@ -51,21 +53,25 @@ REP_LABELS: dict[str, str] = {
 TOKEN_LABELS: dict[str, str] = {
     "cls": "CLS Token",
     "patch_mean": "Mean Patch Token",
+    "cls_patch_concat": "CLS + Mean Patch",
     "reg": "REG Token",
 }
 TOKEN_COLORS: dict[str, str] = {
     "cls": "#1f77b4",
     "patch_mean": "#ff7f0e",
+    "cls_patch_concat": "#2ca02c",
     "reg": "#6a3d9a",
 }
 TOKEN_LINESTYLES: dict[str, str] = {
     "cls": "-",
     "patch_mean": "--",
+    "cls_patch_concat": "-.",
     "reg": ":",
 }
 TOKEN_MARKERS: dict[str, str] = {
     "cls": "o",
     "patch_mean": "s",
+    "cls_patch_concat": "D",
     "reg": "^",
 }
 NORM_QUANTILE_LEVELS: tuple[float, ...] = (0.01, 0.05, 0.25, 0.50, 0.75, 0.95, 0.99)
@@ -157,13 +163,17 @@ def _validate_feature_files(
         if ttr:
             required_arrays.extend([f"reg_{rep}", f"reg_norm_{rep}"])
         for tok in token_types:
-            required_arrays.append(f"{tok}_{rep}")
-        # CLS-to-Mean-Patch CKA always requires both cls_{rep} and patch_mean_{rep}
-        for tok in TOKEN_TYPES:
-            if f"{tok}_{rep}" not in required_arrays:
+            if tok == CONCAT_TOKEN_TYPE:
+                required_arrays.extend([f"cls_{rep}", f"patch_mean_{rep}"])
+            else:
                 required_arrays.append(f"{tok}_{rep}")
-        if ttr and f"cls_{rep}" not in required_arrays:
+        # CLS-to-Mean-Patch CKA always requires both cls_{rep} and patch_mean_{rep}
+        for tok in BASE_FILE_TOKEN_TYPES:
+            required_arrays.append(f"{tok}_{rep}")
+        if ttr:
             required_arrays.append(f"cls_{rep}")
+
+    required_arrays = list(dict.fromkeys(required_arrays))
 
     arrays_meta = manifest["arrays"]
     for name in required_arrays:
@@ -269,11 +279,18 @@ def compute_norm_quantiles(
     grid_size: int,
     sample_idx: int = DEFAULT_NORM_SAMPLE_IDX,
     reg_norm_path: Path | None = None,
+    cls_path: Path | None = None,
+    patch_mean_path: Path | None = None,
 ) -> dict[str, np.ndarray]:
     """Compute per-layer norm quantiles, min/max, mean, std, mean per-image patch max, and spatial maps."""
+    if (cls_path is None) != (patch_mean_path is None):
+        raise ValueError("Both cls_path and patch_mean_path must be provided together to compute cls_patch_concat norms.")
+
     cls_mm = np.load(cls_norm_path, mmap_mode="r")
     patch_mm = np.load(patch_norm_path, mmap_mode="r")
     reg_mm = np.load(reg_norm_path, mmap_mode="r") if reg_norm_path is not None else None
+    cls_feat_mm = np.load(cls_path, mmap_mode="r") if cls_path is not None else None
+    patch_feat_mm = np.load(patch_mean_path, mmap_mode="r") if patch_mean_path is not None else None
     try:
         # cls_mm shape: (N, L), patch_mm shape: (N, L, P), reg_mm shape: (N, L, 1)
         expected_patches = grid_size * grid_size
@@ -291,6 +308,18 @@ def compute_norm_quantiles(
             raise ValueError(
                 f"Expected reg_norm shape (N, {num_layers}, 1) in '{reg_norm_path}', got {reg_mm.shape}."
             )
+        if cls_feat_mm is not None and patch_feat_mm is not None:
+            # cls_feat_mm, patch_feat_mm shapes: (N, L, D)
+            if cls_feat_mm.ndim != 3 or cls_feat_mm.shape[:2] != (n_samples, num_layers):
+                raise ValueError(
+                    f"Expected cls feature shape ({n_samples}, {num_layers}, D) in '{cls_path}', "
+                    f"got {cls_feat_mm.shape}."
+                )
+            if patch_feat_mm.ndim != 3 or patch_feat_mm.shape != cls_feat_mm.shape:
+                raise ValueError(
+                    f"Expected patch_mean feature shape {cls_feat_mm.shape} in '{patch_mean_path}', "
+                    f"got {patch_feat_mm.shape}."
+                )
         n_q = len(NORM_QUANTILE_LEVELS)
         cls_q = np.empty((num_layers, n_q), dtype=np.float64)
         patch_q = np.empty((num_layers, n_q), dtype=np.float64)
@@ -314,6 +343,13 @@ def compute_norm_quantiles(
             reg_min = np.empty(num_layers, dtype=np.float64)
             reg_max = np.empty(num_layers, dtype=np.float64)
 
+        if cls_feat_mm is not None and patch_feat_mm is not None:
+            concat_q = np.empty((num_layers, n_q), dtype=np.float64)
+            concat_mean = np.empty(num_layers, dtype=np.float64)
+            concat_std = np.empty(num_layers, dtype=np.float64)
+            concat_min = np.empty(num_layers, dtype=np.float64)
+            concat_max = np.empty(num_layers, dtype=np.float64)
+
         for layer_idx in range(num_layers):
             c_vals = np.asarray(cls_mm[:, layer_idx], dtype=np.float64)
             # p_mat shape: (N, P)
@@ -334,6 +370,18 @@ def compute_norm_quantiles(
             patch_std[layer_idx] = float(p_vals.std())
             patch_min[layer_idx] = float(p_vals.min())
             patch_max[layer_idx] = float(p_vals.max())
+
+            if cls_feat_mm is not None and patch_feat_mm is not None:
+                # c_feat, p_feat shapes: (N, D)
+                c_feat = np.asarray(cls_feat_mm[:, layer_idx, :], dtype=np.float64)
+                p_feat = np.asarray(patch_feat_mm[:, layer_idx, :], dtype=np.float64)
+                # cat_norms shape: (N,)
+                cat_norms = np.sqrt(np.sum(c_feat * c_feat, axis=-1) + np.sum(p_feat * p_feat, axis=-1))
+                concat_q[layer_idx] = np.quantile(cat_norms, NORM_QUANTILE_LEVELS)
+                concat_mean[layer_idx] = float(cat_norms.mean())
+                concat_std[layer_idx] = float(cat_norms.std())
+                concat_min[layer_idx] = float(cat_norms.min())
+                concat_max[layer_idx] = float(cat_norms.max())
 
             if reg_mm is not None:
                 # r_vals shape: (N,)
@@ -359,6 +407,12 @@ def compute_norm_quantiles(
             "patch_spatial_mean": patch_spatial_mean,
             "patch_spatial_sample": patch_spatial_sample,
         }
+        if cls_feat_mm is not None and patch_feat_mm is not None:
+            result[f"{CONCAT_TOKEN_TYPE}_quantiles"] = concat_q
+            result[f"{CONCAT_TOKEN_TYPE}_mean"] = concat_mean
+            result[f"{CONCAT_TOKEN_TYPE}_std"] = concat_std
+            result[f"{CONCAT_TOKEN_TYPE}_min"] = concat_min
+            result[f"{CONCAT_TOKEN_TYPE}_max"] = concat_max
         if reg_mm is not None:
             result["reg_quantiles"] = reg_q
             result["reg_mean"] = reg_mean
@@ -371,6 +425,10 @@ def compute_norm_quantiles(
         del patch_mm
         if reg_mm is not None:
             del reg_mm
+        if cls_feat_mm is not None:
+            del cls_feat_mm
+        if patch_feat_mm is not None:
+            del patch_feat_mm
 
 
 def fit_powerlaw_from_eigvals(
@@ -583,6 +641,34 @@ def _load_token_layer(mm: np.ndarray, layer_idx: int, dtype: Any) -> np.ndarray:
     raise ValueError(f"Expected 3D or 4D token array, got shape {mm.shape}.")
 
 
+def _open_token_memmaps(features_dir: Path, rep: str, tok: str) -> tuple[np.ndarray, ...]:
+    """Open 1 memmap for standard/reg tokens, or (cls, patch_mean) memmaps for cls_patch_concat."""
+    if tok == CONCAT_TOKEN_TYPE:
+        return (
+            np.load(features_dir / f"cls_{rep}.npy", mmap_mode="r"),
+            np.load(features_dir / f"patch_mean_{rep}.npy", mmap_mode="r"),
+        )
+    return (np.load(features_dir / f"{tok}_{rep}.npy", mmap_mode="r"),)
+
+
+def _load_token_layer_from_memmaps(
+    mms: tuple[np.ndarray, ...],
+    layer_idx: int,
+    dtype: Any,
+) -> np.ndarray:
+    """Load one layer (N, D) from 1 memmap or per-sample L2-normalized halves concatenated to (N, 2*D)."""
+    if len(mms) == 1:
+        return _load_token_layer(mms[0], layer_idx, dtype)
+    if len(mms) == 2:
+        # c_arr, p_arr shapes: (N, D) -> normalize each half per sample in float64 -> output shape: (N, 2*D)
+        c_arr = _load_token_layer(mms[0], layer_idx, np.float64)
+        p_arr = _load_token_layer(mms[1], layer_idx, np.float64)
+        c_unit = c_arr / np.maximum(np.linalg.norm(c_arr, axis=-1, keepdims=True), 1e-12)
+        p_unit = p_arr / np.maximum(np.linalg.norm(p_arr, axis=-1, keepdims=True), 1e-12)
+        return np.concatenate([c_unit, p_unit], axis=-1).astype(dtype, copy=False)
+    raise ValueError(f"Expected 1 or 2 token memmaps, got {len(mms)}.")
+
+
 def _centered_layer_f64(mm: np.ndarray, layer_idx: int, device: torch.device) -> torch.Tensor:
     """Load one layer (N, D) from a memmap, center it, and return float64 tensor on device."""
     arr = _load_token_layer(mm, layer_idx, np.float64)
@@ -590,29 +676,41 @@ def _centered_layer_f64(mm: np.ndarray, layer_idx: int, device: torch.device) ->
     return torch.from_numpy(arr).to(device=device, dtype=torch.float64)
 
 
+def _centered_layer_f64_from_memmaps(
+    mms: tuple[np.ndarray, ...],
+    layer_idx: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Load one layer from 1 or 2 memmaps, center it, and return float64 tensor on device."""
+    arr = _load_token_layer_from_memmaps(mms, layer_idx, np.float64)
+    arr = arr - arr.mean(axis=0, keepdims=True)
+    return torch.from_numpy(arr).to(device=device, dtype=torch.float64)
+
+
 def compute_linear_cka_matrix(
-    array_path: Path,
+    array_path: Path | tuple[Path, Path],
     num_layers: int,
     device: torch.device,
 ) -> dict[str, np.ndarray]:
     """Compute exact LxL Linear CKA matrix plus adjacent and final-layer curves."""
-    mm = np.load(array_path, mmap_mode="r")
+    paths = array_path if isinstance(array_path, tuple) else (array_path,)
+    mms = tuple(np.load(p, mmap_mode="r") for p in paths)
     try:
         cka_matrix = np.ones((num_layers, num_layers), dtype=np.float64)
         self_norms = np.empty(num_layers, dtype=np.float64)
 
         with torch.no_grad():
             for idx in range(num_layers):
-                xa = _centered_layer_f64(mm, idx, device)
-                # gram_a shape: (D, D)
+                xa = _centered_layer_f64_from_memmaps(mms, idx, device)
+                # gram_a shape: (D, D) or (2*D, 2*D)
                 gram_a = xa.T @ xa
                 self_norms[idx] = float(torch.linalg.matrix_norm(gram_a, ord="fro").item())
 
             for a in range(num_layers):
-                xa = _centered_layer_f64(mm, a, device)
+                xa = _centered_layer_f64_from_memmaps(mms, a, device)
                 norm_a = self_norms[a]
                 for b in range(a + 1, num_layers):
-                    xb = _centered_layer_f64(mm, b, device)
+                    xb = _centered_layer_f64_from_memmaps(mms, b, device)
                     norm_b = self_norms[b]
                     if norm_a <= 0.0 or norm_b <= 0.0:
                         val = 0.0
@@ -631,7 +729,8 @@ def compute_linear_cka_matrix(
             "to_final": to_final,
         }
     finally:
-        del mm
+        for mm in mms:
+            del mm
 
 
 def compute_token_pair_cka(
@@ -673,7 +772,7 @@ def compute_cls_to_mean_patch_cka(
 
 
 def compute_mutual_knn_overlaps(
-    array_path: Path,
+    array_path: Path | tuple[Path, Path],
     num_layers: int,
     knn_ks: list[int],
     metric_norm: str,
@@ -688,9 +787,10 @@ def compute_mutual_knn_overlaps(
     if sorted_ks[0] < 1:
         raise ValueError(f"All k values in knn_ks must be >= 1, got {sorted_ks}.")
 
-    mm = np.load(array_path, mmap_mode="r")
+    paths = array_path if isinstance(array_path, tuple) else (array_path,)
+    mms = tuple(np.load(p, mmap_mode="r") for p in paths)
     try:
-        n_samples = int(mm.shape[0])
+        n_samples = int(mms[0].shape[0])
         if max_k >= n_samples:
             raise ValueError(f"k-NN max_k={max_k} must be strictly less than num_samples={n_samples}.")
 
@@ -698,11 +798,11 @@ def compute_mutual_knn_overlaps(
         neighbors_all = np.empty((num_layers, n_samples, max_k), dtype=np.int32)
         with torch.no_grad():
             for layer_idx in range(num_layers):
-                raw_x = np.array(_load_token_layer(mm, layer_idx, np.float32), copy=True)
+                raw_x = np.array(_load_token_layer_from_memmaps(mms, layer_idx, np.float32), copy=True)
                 x_dev = torch.from_numpy(raw_x).to(device=device, dtype=torch.float32)
                 normed = normalize_for_metric(x_dev, metric_norm)
                 cos_vecs = F.normalize(normed, p=2, dim=-1, eps=1e-12)
-                # cos_vecs_t shape: (D, N)
+                # cos_vecs_t shape: (D, N) or (2*D, N)
                 cos_vecs_t = cos_vecs.T
 
                 for start in range(0, n_samples, batch_size):
@@ -743,7 +843,8 @@ def compute_mutual_knn_overlaps(
             }
         return results
     finally:
-        del mm
+        for mm in mms:
+            del mm
 
 
 def compute_cls_patch_cosine_stats(
@@ -970,8 +1071,9 @@ def _plot_token_norms_candle(
     title_prefix: str,
 ) -> None:
     n_rows = len(representations)
+    has_concat = all(f"{CONCAT_TOKEN_TYPE}_quantiles" in norm_results[rep] for rep in representations)
     has_reg = all("reg_quantiles" in norm_results[rep] for rep in representations)
-    n_cols = 3 if has_reg else 2
+    n_cols = 2 + int(has_concat) + int(has_reg)
     layers = np.arange(1, num_layers + 1)
     fig, axes = plt.subplots(n_rows, n_cols, figsize=(6.3 * n_cols, 3.6 * n_rows), squeeze=False, sharex=True)
 
@@ -1018,8 +1120,27 @@ def _plot_token_norms_candle(
         ax_patch.set_ylabel("L2 Norm (raw)")
         ax_patch.grid(alpha=0.25)
 
+        col_idx = 2
+        if has_concat:
+            ax_concat = axes[row_idx, col_idx]
+            _draw_candle_series(
+                ax_concat,
+                layers,
+                stats[f"{CONCAT_TOKEN_TYPE}_quantiles"],
+                stats[f"{CONCAT_TOKEN_TYPE}_min"],
+                stats[f"{CONCAT_TOKEN_TYPE}_max"],
+                stats[f"{CONCAT_TOKEN_TYPE}_mean"],
+                color,
+            )
+            ax_concat.set_title(f"{REP_LABELS[rep]} — CLS + Mean Patch Norms")
+            ax_concat.set_ylabel("L2 Norm (raw)")
+            ax_concat.grid(alpha=0.25)
+            if row_idx == 0:
+                ax_concat.legend(loc="upper left", fontsize=8)
+            col_idx += 1
+
         if has_reg:
-            ax_reg = axes[row_idx, 2]
+            ax_reg = axes[row_idx, col_idx]
             _draw_candle_series(
                 ax_reg,
                 layers,
@@ -1032,12 +1153,12 @@ def _plot_token_norms_candle(
             ax_reg.set_title(f"{REP_LABELS[rep]} — REG Token Norms")
             ax_reg.set_ylabel("L2 Norm (raw)")
             ax_reg.grid(alpha=0.25)
+            if row_idx == 0:
+                ax_reg.legend(loc="upper left", fontsize=8)
 
         if row_idx == 0:
             ax_cls.legend(loc="upper left", fontsize=8)
             ax_patch.legend(loc="upper left", fontsize=8)
-            if has_reg:
-                axes[row_idx, 2].legend(loc="upper left", fontsize=8)
 
     for col in range(n_cols):
         axes[-1, col].set_xlabel("Layer")
@@ -1869,6 +1990,14 @@ def replot_from_run(
     cos_results: dict[str, dict[str, np.ndarray]] = {}
 
     is_ttr = ("ttr" in summary and bool(summary["ttr"]))
+    has_concat = CONCAT_TOKEN_TYPE in toks
+    concat_norm_keys = (
+        f"{CONCAT_TOKEN_TYPE}_quantiles",
+        f"{CONCAT_TOKEN_TYPE}_mean",
+        f"{CONCAT_TOKEN_TYPE}_std",
+        f"{CONCAT_TOKEN_TYPE}_min",
+        f"{CONCAT_TOKEN_TYPE}_max",
+    )
     reg_norm_keys = ("reg_quantiles", "reg_mean", "reg_std", "reg_min", "reg_max")
     cls_reg_cos_keys = ("mean", "std", "quantiles")
     attn_reg_keys = ("mean_l", "std_l", "max_head_l", "mean_lh", "std_lh")
@@ -1899,6 +2028,9 @@ def replot_from_run(
                 norm_results[rep]["patch_spatial_mean"] = np.asarray(m[f"{rep}_norm_patch_spatial_mean"])
             if (not sample_idx_changed) and (f"{rep}_norm_patch_spatial_sample" in m.files):
                 norm_results[rep]["patch_spatial_sample"] = np.asarray(m[f"{rep}_norm_patch_spatial_sample"])
+            if has_concat:
+                for ck in concat_norm_keys:
+                    norm_results[rep][ck] = np.asarray(m[f"{rep}_norm_{ck}"])
             if is_ttr:
                 for reg_k in reg_norm_keys:
                     norm_results[rep][reg_k] = np.asarray(m[f"{rep}_norm_{reg_k}"])
@@ -2155,6 +2287,8 @@ def analyze_features(
                 grid_size=grid_size,
                 sample_idx=norm_sample_idx,
                 reg_norm_path=(features_dir / f"reg_norm_{rep}.npy") if ttr else None,
+                cls_path=(features_dir / f"cls_{rep}.npy") if CONCAT_TOKEN_TYPE in toks else None,
+                patch_mean_path=(features_dir / f"patch_mean_{rep}.npy") if CONCAT_TOKEN_TYPE in toks else None,
             )
             norm_results[rep] = norm_stats
             for k_name, arr in norm_stats.items():
@@ -2206,11 +2340,16 @@ def analyze_features(
                 knn_results_by_k[k][rep] = {}
 
             for tok in toks:
-                arr_path = features_dir / f"{tok}_{rep}.npy"
+                tok_source: Path | tuple[Path, Path] = (
+                    (features_dir / f"cls_{rep}.npy", features_dir / f"patch_mean_{rep}.npy")
+                    if tok == CONCAT_TOKEN_TYPE
+                    else (features_dir / f"{tok}_{rep}.npy")
+                )
+                tok_dim = 2 * embed_dim if tok == CONCAT_TOKEN_TYPE else embed_dim
                 print(f"  [rep={rep}, tok={tok}] Computing spectral metrics, PR, TwoNN ID, Anisotropy...")
-                mm = np.load(arr_path, mmap_mode="r")
+                mms = _open_token_memmaps(features_dir, rep, tok)
                 try:
-                    eigvals_all = np.empty((num_layers, embed_dim), dtype=np.float64)
+                    eigvals_all = np.empty((num_layers, tok_dim), dtype=np.float64)
                     spec_ent = np.empty(num_layers, dtype=np.float64)
                     spec_ent_norm = np.empty(num_layers, dtype=np.float64)
                     eff_rank = np.empty(num_layers, dtype=np.float64)
@@ -2221,7 +2360,7 @@ def analyze_features(
                     aniso_arr = np.empty(num_layers, dtype=np.float64)
 
                     for layer_idx in range(num_layers):
-                        x_layer = _load_token_layer(mm, layer_idx, np.float32)
+                        x_layer = _load_token_layer_from_memmaps(mms, layer_idx, np.float32)
                         s_res = compute_spectral_metrics(
                             x_layer,
                             fit_min_rank=spectrum_fit_min_rank,
@@ -2245,7 +2384,8 @@ def analyze_features(
                             device=device,
                         )
                 finally:
-                    del mm
+                    for mm in mms:
+                        del mm
 
                 tok_geom = {
                     "eigvals": eigvals_all,
@@ -2263,14 +2403,14 @@ def analyze_features(
                     npz_payload[f"{rep}_{tok}_{k_name}"] = val
 
                 print(f"  [rep={rep}, tok={tok}] Computing Linear CKA matrix...")
-                cka_res = compute_linear_cka_matrix(arr_path, num_layers=num_layers, device=device)
+                cka_res = compute_linear_cka_matrix(tok_source, num_layers=num_layers, device=device)
                 cka_results[rep][tok] = cka_res
                 for k_name, val in cka_res.items():
                     npz_payload[f"{rep}_{tok}_cka_{k_name}"] = val
 
                 print(f"  [rep={rep}, tok={tok}] Computing Mutual k-NN overlaps (ks={ks}, norm={metric_norm})...")
                 knn_res = compute_mutual_knn_overlaps(
-                    arr_path,
+                    tok_source,
                     num_layers=num_layers,
                     knn_ks=ks,
                     metric_norm=metric_norm,
@@ -2357,6 +2497,7 @@ def analyze_features(
             "spectrum_fit_max_rank": spectrum_fit_max_rank,
             "spectrum_rel_tol": spectrum_rel_tol,
             "effective_rank_definition": "roy_vetterli_covariance_eigenvalues",
+            "cls_patch_concat_definition": "per_sample_l2_normalized_halves",
             "attention_entropy_definition": "renormalized_over_P_patches_nats",
             "seed": seed,
             "created_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),

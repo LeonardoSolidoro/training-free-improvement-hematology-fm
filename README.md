@@ -166,6 +166,22 @@ python src/lodo_layer_selection.py \
 
 ---
 
+## 11. Layer-Wise Dense Probing (Segmentation)
+
+Evaluate frozen `block` spatial patch tokens across all layers **on the fly** (no `(N, L, P, D)` patch features persisted to disk) using lightweight `1×1` linear segmentation probes (`BatchNorm2d(affine=False)` + `Conv2d`) trained with unweighted Cross-Entropy and selected per layer on `val_miou` across a learning rate grid:
+
+```bash
+sbatch jobs/eval_dense_probing.sbatch \
+  dinobloom_l \
+  /p/project1/hai_1421/shared/group4/models/DinoBloom-L/DinoBloom-L.pth \
+  wbcattplus \
+  /p/project1/hai_1421/shared/group4/data/wbcattplus
+```
+
+Pass `--calibration-dir <register_neurons_run_dir>` to evaluate with frozen Test-Time Register hooks, and `--replot-dir <dense_probing_run_dir>` to regenerate all 7 plots from `metrics.npz` and `summary.json` without a GPU.
+
+---
+
 ## Project Structure
 
 ```text
@@ -177,6 +193,7 @@ python src/lodo_layer_selection.py \
 ├── jobs/
 │   ├── ablate_anisotropy_downstream.sbatch
 │   ├── analyze_layerwise.sbatch
+│   ├── eval_dense_probing.sbatch
 │   ├── eval_downstream.sbatch
 │   ├── extract_layerwise.sbatch
 │   ├── extract_layerwise_ttr.sbatch
@@ -192,6 +209,7 @@ python src/lodo_layer_selection.py \
 │   ├── ablate_anisotropy_downstream.py
 │   ├── analyze_layerwise.py
 │   ├── correlate_metrics_downstream.py
+│   ├── eval_dense_probing.py
 │   ├── eval_downstream.py
 │   ├── extract_layerwise.py
 │   ├── extract_layerwise_ttr.py
