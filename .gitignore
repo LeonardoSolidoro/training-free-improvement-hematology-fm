@@ -48,6 +48,7 @@ __MACOSX/
 *.swo
 .vscode/
 .idea/
+*.code-workspace
 
 # Temporary files
 tmp/

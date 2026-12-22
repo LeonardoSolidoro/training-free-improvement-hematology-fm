@@ -65,7 +65,7 @@ python src/analyze_layerwise.py --replot-dir /p/project1/hai_1421/<user>/results
 
 ## 6. Downstream Evaluation per Layer
 
-Evaluate every layer's CLS, mean patch, and CLS+mean patch representations across weighted 1-NN/20-NN, k-NN retrieval (`Precision@k` / `Recall@k`), L2 linear probe, 1-hidden-layer MLP, rare-class (bottom-25%) Tail-F1, and 5-/20-shot probing on a deterministic 80/20 leak-free split, saving `metrics.npz`, `summary.json`, and `plots/` under `/p/project1/hai_1421/<user>/results/runs/<dataset_name>_<model_name>_downstream/`:
+Evaluate every layer's CLS, mean patch, and CLS+mean patch representations across weighted 1-NN/20-NN, k-NN retrieval (`Precision@k` / `Recall@k`), L2 linear probe, rare-class (bottom-25%) Tail-F1, and 5-/20-shot probing on a deterministic 80/20 leak-free split, saving `metrics.npz`, `summary.json`, and `plots/` under `/p/project1/hai_1421/<user>/results/runs/<dataset_name>_<model_name>_downstream/`:
 
 ```bash
 sbatch jobs/eval_downstream.sbatch /p/project1/hai_1421/shared/group4/data/features/acevedo/dinobloom_l
@@ -90,7 +90,7 @@ python src/correlate_metrics_downstream.py \
 
 ## 8. Leave-One-Dataset-Out (LODO) Layer Selection
 
-Run Leave-One-Dataset-Out validation across all datasets (defaulting to `--layer-range second_half`, `--representations block`, excluding monotonic final-layer metrics unless `--include-monotonic` is passed, and evaluating `cls`, `patch_mean`, plus `reg` when `--ttr` is passed), writing `report.txt`, `summary.json`, `lodo_results.npz`, and per-fold + averaged heatmaps (`plots/fold_<dataset>/`, `plots/avg/`) directly into `--output-dir`:
+Run Leave-One-Dataset-Out validation across all datasets (defaulting to `--layer-range second_half`, `--representations block`, excluding monotonic final-layer metrics unless `--include-monotonic` is passed, evaluating `knn_1`/`knn_20`/`linear`/`fewshot_5`/`fewshot_20` for classification and `Precision@k` for retrieval across `cls`, `patch_mean`, plus `reg` when `--ttr` is passed), writing `report.txt`, `summary.json`, `lodo_results.npz`, and per-fold + averaged heatmaps (`plots/fold_<dataset>/`, `plots/avg/`) directly into `--output-dir`:
 
 ```bash
 python src/lodo_layer_selection.py \

@@ -20,10 +20,11 @@ from scipy.stats import spearmanr
 
 REPRESENTATION_NAMES: tuple[str, str, str] = ("attn", "ffn", "block")
 TOKEN_TYPES: tuple[str, str] = ("cls", "patch_mean")
-SCORE_TYPES: tuple[str, str, str, str] = ("accuracy", "weighted_f1", "tail_f1", "retrieval")
+SCORE_TYPES: tuple[str, str, str, str, str] = ("accuracy", "balanced_accuracy", "weighted_f1", "tail_f1", "retrieval")
 
 SCORE_TYPE_LABELS: dict[str, str] = {
     "accuracy": "Accuracy",
+    "balanced_accuracy": "Balanced Accuracy",
     "weighted_f1": "Weighted F1",
     "tail_f1": "Tail-Class F1",
     "retrieval": "k-NN Retrieval (Precision@k / Recall@k)",
@@ -92,11 +93,10 @@ def _extract_downstream_scores(
 ) -> list[tuple[str, str, np.ndarray]]:
     """Extract downstream score curves across layers for one (rep, token, score_type)."""
     specs: list[tuple[str, str, str]] = []
-    if score_type in ("accuracy", "weighted_f1", "tail_f1"):
+    if score_type in ("accuracy", "balanced_accuracy", "weighted_f1", "tail_f1"):
         for k in downstream_knn_ks:
             specs.append((f"knn_{k}", f"Weighted {k}-NN", f"{rep}_{tok}_knn_{k}_{score_type}"))
         specs.append(("linear", "Linear Probe", f"{rep}_{tok}_linear_{score_type}"))
-        specs.append(("mlp", "MLP", f"{rep}_{tok}_mlp_{score_type}"))
         for shot in fewshot_shots:
             specs.append((f"fewshot_{shot}", f"{shot}-Shot", f"{rep}_{tok}_fewshot_{shot}_{score_type}_mean"))
     elif score_type == "retrieval":

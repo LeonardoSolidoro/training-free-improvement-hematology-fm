@@ -16,7 +16,7 @@ usage() {
 Usage: sbatch $(basename "$0") <dataset_name> <input_dir> <output_dir> [extra args...]
 
 Arguments:
-  dataset_name   One of: mll23, acevedo, ku_optofil_pbc
+  dataset_name   One of: mll23, acevedo, ku_optofil_pbc, wbcattplus
   input_dir      Raw dataset directory path
   output_dir     Output root directory (writes to <output_dir>/<dataset_name>/)
   extra args     Optional flags forwarded to preprocess_dataset.py (e.g. --overwrite)

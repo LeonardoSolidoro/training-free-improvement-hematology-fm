@@ -21,7 +21,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from sklearn.metrics import accuracy_score, f1_score
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
 from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 
 DEFAULT_OUTPUT_ROOT = Path("/p/project1/hai_1421/solidoro1/results/runs")
@@ -35,12 +35,6 @@ DEFAULT_KNN_KS: tuple[int, int] = (1, 20)
 DEFAULT_KNN_TEMPERATURE: float = 0.07
 DEFAULT_RETRIEVAL_KS: tuple[int, int, int, int] = (1, 5, 10, 20)
 DEFAULT_LOGREG_C_GRID: tuple[float, ...] = (0.01, 0.1, 1.0, 10.0)
-DEFAULT_MLP_HIDDEN_DIM: int = 512
-DEFAULT_MLP_DROPOUT: float = 0.1
-DEFAULT_MLP_EPOCHS: int = 30
-DEFAULT_MLP_LR: float = 1e-3
-DEFAULT_MLP_WEIGHT_DECAY: float = 1e-2
-DEFAULT_MLP_BATCH_SIZE: int = 256
 DEFAULT_FEWSHOT_SHOTS: tuple[int, int] = (5, 20)
 DEFAULT_FEWSHOT_SEEDS: int = 10
 DEFAULT_FEWSHOT_C: float = 1.0
@@ -64,13 +58,11 @@ PROBE_COLORS: dict[str, str] = {
     "knn_1": "#1f77b4",
     "knn_20": "#17becf",
     "linear": "#ff7f0e",
-    "mlp": "#2ca02c",
 }
 PROBE_LABELS: dict[str, str] = {
     "knn_1": "Weighted 1-NN",
     "knn_20": "Weighted 20-NN",
     "linear": "Linear Probe",
-    "mlp": "1-Hidden-Layer MLP",
 }
 
 
@@ -223,8 +215,9 @@ def compute_classification_metrics(
     num_classes: int,
     rare_class_indices: np.ndarray,
 ) -> dict[str, Any]:
-    """Compute Accuracy, Weighted F1, Tail-Class F1, and per-class F1."""
+    """Compute Accuracy, Balanced Accuracy, Weighted F1, Tail-Class F1, and per-class F1."""
     accuracy = float(accuracy_score(y_true, y_pred))
+    balanced_accuracy = float(balanced_accuracy_score(y_true, y_pred))
     weighted_f1 = float(f1_score(y_true, y_pred, average="weighted", zero_division=0))
     per_class_f1 = f1_score(
         y_true,
@@ -236,6 +229,7 @@ def compute_classification_metrics(
     tail_f1 = float(per_class_f1[rare_class_indices].mean())
     return {
         "accuracy": accuracy,
+        "balanced_accuracy": balanced_accuracy,
         "weighted_f1": weighted_f1,
         "tail_f1": tail_f1,
         "per_class_f1": per_class_f1,
@@ -458,96 +452,6 @@ def evaluate_linear_probe(
     return metrics
 
 
-class OneHiddenLayerMLP(nn.Module):
-    """Single-hidden-layer MLP classifier with GELU non-linearity and Dropout."""
-
-    def __init__(self, in_dim: int, hidden_dim: int, num_classes: int, dropout: float) -> None:
-        super().__init__()
-        self.fc1 = nn.Linear(in_dim, hidden_dim)
-        self.act = nn.GELU()
-        self.drop = nn.Dropout(dropout)
-        self.fc2 = nn.Linear(hidden_dim, num_classes)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x shape: (B, in_dim)
-        h = self.fc1(x)  # shape: (B, hidden_dim)
-        h = self.drop(self.act(h))  # shape: (B, hidden_dim)
-        return self.fc2(h)  # shape: (B, num_classes)
-
-
-def evaluate_mlp_probe(
-    x_train_fit: torch.Tensor,
-    y_train_fit: np.ndarray,
-    x_val: torch.Tensor,
-    y_val: np.ndarray,
-    x_test: torch.Tensor,
-    y_test: np.ndarray,
-    num_classes: int,
-    rare_class_indices: np.ndarray,
-    hidden_dim: int,
-    dropout: float,
-    epochs: int,
-    lr: float,
-    weight_decay: float,
-    batch_size: int,
-    seed: int,
-    device: torch.device,
-    standardize: bool = True,
-) -> dict[str, Any]:
-    """Train a 1-hidden-layer MLP on train_fit, select best checkpoint on val, and evaluate on test."""
-    set_seed(seed)
-    x_fit_dev = x_train_fit.to(device=device, dtype=torch.float32)
-    x_val_dev = x_val.to(device=device, dtype=torch.float32)
-    x_test_dev = x_test.to(device=device, dtype=torch.float32)
-    if standardize:
-        x_fit_d, x_val_d, x_test_d = _standardize_fit_transform(x_fit_dev, x_val_dev, x_test_dev)
-    else:
-        x_fit_d, x_val_d, x_test_d = x_fit_dev, x_val_dev, x_test_dev
-    y_fit_t = torch.from_numpy(y_train_fit).to(device=device, dtype=torch.long)
-    n_fit, in_dim = x_fit_d.shape
-
-    mlp = OneHiddenLayerMLP(in_dim=in_dim, hidden_dim=hidden_dim, num_classes=num_classes, dropout=dropout).to(device)
-    optimizer = torch.optim.AdamW(mlp.parameters(), lr=lr, weight_decay=weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
-
-    gen = torch.Generator(device=device)
-    gen.manual_seed(seed)
-
-    best_val_wf1 = -1.0
-    best_state: dict[str, torch.Tensor] | None = None
-
-    for _epoch in range(epochs):
-        mlp.train()
-        perm = torch.randperm(n_fit, generator=gen, device=device)
-        for start in range(0, n_fit, batch_size):
-            batch_idx = perm[start : start + batch_size]
-            optimizer.zero_grad()
-            logits = mlp(x_fit_d[batch_idx])
-            loss = F.cross_entropy(logits, y_fit_t[batch_idx])
-            loss.backward()
-            optimizer.step()
-        scheduler.step()
-
-        mlp.eval()
-        with torch.no_grad():
-            val_preds = mlp(x_val_d).argmax(dim=1).cpu().numpy()
-        val_wf1 = float(f1_score(y_val, val_preds, average="weighted", zero_division=0))
-        if val_wf1 > best_val_wf1:
-            best_val_wf1 = val_wf1
-            best_state = {k: v.detach().clone() for k, v in mlp.state_dict().items()}
-
-    if best_state is None:
-        raise RuntimeError("MLP probe failed to record a valid validation checkpoint.")
-    mlp.load_state_dict(best_state)
-    mlp.eval()
-    with torch.no_grad():
-        test_preds = mlp(x_test_d).argmax(dim=1).cpu().numpy()
-
-    metrics = compute_classification_metrics(y_test, test_preds, num_classes, rare_class_indices)
-    metrics["val_weighted_f1"] = best_val_wf1
-    return metrics
-
-
 def evaluate_fewshot_probing(
     x_train_full: torch.Tensor,
     y_train_full: np.ndarray,
@@ -583,6 +487,7 @@ def evaluate_fewshot_probing(
     out: dict[int, dict[str, np.ndarray]] = {}
     for k_shot in sorted_shots:
         acc_seeds = np.empty(num_seeds, dtype=np.float64)
+        bacc_seeds = np.empty(num_seeds, dtype=np.float64)
         wf1_seeds = np.empty(num_seeds, dtype=np.float64)
         tf1_seeds = np.empty(num_seeds, dtype=np.float64)
 
@@ -601,15 +506,19 @@ def evaluate_fewshot_probing(
                 preds = clf(x_te_u).argmax(dim=1).cpu().numpy()
             m = compute_classification_metrics(y_test, preds, num_classes, rare_class_indices)
             acc_seeds[seed_idx] = m["accuracy"]
+            bacc_seeds[seed_idx] = m["balanced_accuracy"]
             wf1_seeds[seed_idx] = m["weighted_f1"]
             tf1_seeds[seed_idx] = m["tail_f1"]
 
         out[k_shot] = {
             "accuracy_seeds": acc_seeds,
+            "balanced_accuracy_seeds": bacc_seeds,
             "weighted_f1_seeds": wf1_seeds,
             "tail_f1_seeds": tf1_seeds,
             "accuracy_mean": np.array(acc_seeds.mean(), dtype=np.float64),
             "accuracy_std": np.array(acc_seeds.std(), dtype=np.float64),
+            "balanced_accuracy_mean": np.array(bacc_seeds.mean(), dtype=np.float64),
+            "balanced_accuracy_std": np.array(bacc_seeds.std(), dtype=np.float64),
             "weighted_f1_mean": np.array(wf1_seeds.mean(), dtype=np.float64),
             "weighted_f1_std": np.array(wf1_seeds.std(), dtype=np.float64),
             "tail_f1_mean": np.array(tf1_seeds.mean(), dtype=np.float64),
@@ -632,8 +541,15 @@ def _plot_knn_classification(
     image_rep_names: tuple[str, ...] | list[str] = IMAGE_REP_NAMES,
 ) -> None:
     layers = np.arange(1, num_layers + 1)
-    metric_cols = (("accuracy", "Accuracy"), ("weighted_f1", "Weighted F1"), ("tail_f1", "Tail-Class F1"))
-    fig, axes = plt.subplots(len(knn_ks), 3, figsize=(15.5, 4.2 * len(knn_ks)), squeeze=False, sharex=True)
+    metric_cols = (
+        ("accuracy", "Accuracy"),
+        ("balanced_accuracy", "Balanced Accuracy"),
+        ("weighted_f1", "Weighted F1"),
+        ("tail_f1", "Tail-Class F1"),
+    )
+    fig, axes = plt.subplots(
+        len(knn_ks), len(metric_cols), figsize=(5.0 * len(metric_cols), 4.2 * len(knn_ks)), squeeze=False, sharex=True
+    )
 
     for r_idx, k in enumerate(knn_ks):
         for c_idx, (m_key, m_label) in enumerate(metric_cols):
@@ -700,7 +616,7 @@ def _plot_knn_retrieval(
     plt.close(fig)
 
 
-def _plot_linear_and_mlp(
+def _plot_linear_probe(
     out_path: Path,
     results: dict[str, dict[str, Any]],
     num_layers: int,
@@ -708,32 +624,34 @@ def _plot_linear_and_mlp(
     image_rep_names: tuple[str, ...] | list[str] = IMAGE_REP_NAMES,
 ) -> None:
     layers = np.arange(1, num_layers + 1)
-    metric_cols = (("accuracy", "Accuracy"), ("weighted_f1", "Weighted F1"), ("tail_f1", "Tail-Class F1"))
-    rows = (("linear", "Linear Probe (L2 LogReg)"), ("mlp", "1-Hidden-Layer MLP"))
-    fig, axes = plt.subplots(2, 3, figsize=(15.5, 8.2), squeeze=False, sharex=True)
+    metric_cols = (
+        ("accuracy", "Accuracy"),
+        ("balanced_accuracy", "Balanced Accuracy"),
+        ("weighted_f1", "Weighted F1"),
+        ("tail_f1", "Tail-Class F1"),
+    )
+    fig, axes = plt.subplots(1, len(metric_cols), figsize=(5.0 * len(metric_cols), 4.4), squeeze=False, sharex=True)
 
-    for r_idx, (p_key, p_title) in enumerate(rows):
-        for c_idx, (m_key, m_label) in enumerate(metric_cols):
-            ax = axes[r_idx, c_idx]
-            for img_rep in image_rep_names:
-                ax.plot(
-                    layers,
-                    results[img_rep][f"{p_key}_{m_key}"],
-                    marker="o",
-                    markersize=3.5,
-                    color=IMAGE_REP_COLORS[img_rep],
-                    label=IMAGE_REP_LABELS[img_rep],
-                )
-            ax.set_title(f"{p_title} — {m_label}")
-            ax.set_ylabel(m_label)
-            ax.set_ylim(0.0, 1.02)
-            ax.grid(alpha=0.25)
-            ax.legend(fontsize=8)
-            if r_idx == 1:
-                ax.set_xlabel("Layer")
-                ax.set_xticks(layers if num_layers <= 16 else layers[::2])
+    for c_idx, (m_key, m_label) in enumerate(metric_cols):
+        ax = axes[0, c_idx]
+        for img_rep in image_rep_names:
+            ax.plot(
+                layers,
+                results[img_rep][f"linear_{m_key}"],
+                marker="o",
+                markersize=3.5,
+                color=IMAGE_REP_COLORS[img_rep],
+                label=IMAGE_REP_LABELS[img_rep],
+            )
+        ax.set_title(f"Linear Probe (L2 LogReg) — {m_label}")
+        ax.set_ylabel(m_label)
+        ax.set_ylim(0.0, 1.02)
+        ax.set_xlabel("Layer")
+        ax.set_xticks(layers if num_layers <= 16 else layers[::2])
+        ax.grid(alpha=0.25)
+        ax.legend(fontsize=8)
 
-    fig.suptitle(f"{title_prefix}: Linear Probe & MLP Performance per Layer", fontsize=13, y=0.995)
+    fig.suptitle(f"{title_prefix}: Linear Probe Performance per Layer", fontsize=13, y=0.995)
     fig.tight_layout()
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
@@ -748,11 +666,18 @@ def _plot_all_probes_comparison(
     image_rep_names: tuple[str, ...] | list[str] = IMAGE_REP_NAMES,
 ) -> None:
     layers = np.arange(1, num_layers + 1)
-    metric_rows = (("accuracy", "Accuracy"), ("weighted_f1", "Weighted F1"), ("tail_f1", "Tail-Class F1"))
-    probe_prefixes = [f"knn_{k}" for k in knn_ks] + ["linear", "mlp"]
+    metric_rows = (
+        ("accuracy", "Accuracy"),
+        ("balanced_accuracy", "Balanced Accuracy"),
+        ("weighted_f1", "Weighted F1"),
+        ("tail_f1", "Tail-Class F1"),
+    )
+    probe_prefixes = [f"knn_{k}" for k in knn_ks] + ["linear"]
     n_cols = len(image_rep_names)
 
-    fig, axes = plt.subplots(3, n_cols, figsize=(5.1 * n_cols, 11.5), squeeze=False, sharex=True)
+    fig, axes = plt.subplots(
+        len(metric_rows), n_cols, figsize=(5.1 * n_cols, 3.8 * len(metric_rows)), squeeze=False, sharex=True
+    )
     for r_idx, (m_key, m_label) in enumerate(metric_rows):
         for c_idx, img_rep in enumerate(image_rep_names):
             ax = axes[r_idx, c_idx]
@@ -768,7 +693,7 @@ def _plot_all_probes_comparison(
             ax.set_ylim(0.0, 1.02)
             ax.grid(alpha=0.25)
             ax.legend(fontsize=7)
-            if r_idx == 2:
+            if r_idx == len(metric_rows) - 1:
                 ax.set_xlabel("Layer")
                 ax.set_xticks(layers if num_layers <= 16 else layers[::2])
 
@@ -789,7 +714,7 @@ def _plot_rare_class_performance(
     image_rep_names: tuple[str, ...] | list[str] = IMAGE_REP_NAMES,
 ) -> None:
     layers = np.arange(1, num_layers + 1)
-    probe_prefixes = [f"knn_{k}" for k in knn_ks] + ["linear", "mlp"]
+    probe_prefixes = [f"knn_{k}" for k in knn_ks] + ["linear"]
     rare_set = set(rare_class_indices.tolist())
     n_cols = len(image_rep_names)
 
@@ -838,8 +763,15 @@ def _plot_fewshot_probing(
     image_rep_names: tuple[str, ...] | list[str] = IMAGE_REP_NAMES,
 ) -> None:
     layers = np.arange(1, num_layers + 1)
-    metric_cols = (("accuracy", "Accuracy"), ("weighted_f1", "Weighted F1"), ("tail_f1", "Tail-Class F1"))
-    fig, axes = plt.subplots(len(shots), 3, figsize=(15.5, 4.2 * len(shots)), squeeze=False, sharex=True)
+    metric_cols = (
+        ("accuracy", "Accuracy"),
+        ("balanced_accuracy", "Balanced Accuracy"),
+        ("weighted_f1", "Weighted F1"),
+        ("tail_f1", "Tail-Class F1"),
+    )
+    fig, axes = plt.subplots(
+        len(shots), len(metric_cols), figsize=(5.0 * len(metric_cols), 4.2 * len(shots)), squeeze=False, sharex=True
+    )
 
     for r_idx, k_shot in enumerate(shots):
         for c_idx, (m_key, m_label) in enumerate(metric_cols):
@@ -879,10 +811,11 @@ def _plot_best_layer_table(
     """Plot per-representation Score x Task summary tables showing best layer and best score."""
     cls_scores: tuple[tuple[str, str], ...] = (
         ("accuracy", "Accuracy"),
+        ("balanced_accuracy", "Balanced Accuracy"),
         ("weighted_f1", "Weighted F1"),
         ("tail_f1", "Tail-Class F1"),
     )
-    trained_tasks: list[tuple[str, str]] = [("Linear Probe", "linear"), ("MLP", "mlp")] if include_trained_probes else []
+    trained_tasks: list[tuple[str, str]] = [("Linear Probe", "linear")] if include_trained_probes else []
     cls_tasks: list[tuple[str, str]] = (
         [(f"{k}-NN", f"knn_{k}") for k in knn_ks]
         + trained_tasks
@@ -897,7 +830,7 @@ def _plot_best_layer_table(
     n_rows = len(image_rep_names)
     n_cls_cols = len(cls_tasks)
     n_ret_cols = len(retrieval_ks)
-    fig = plt.figure(figsize=(max(13.5, 1.35 * (n_cls_cols + n_ret_cols)), 3.3 * n_rows))
+    fig = plt.figure(figsize=(max(13.5, 1.35 * (n_cls_cols + n_ret_cols)), 3.8 * n_rows))
     gs = fig.add_gridspec(n_rows, 2, width_ratios=[n_cls_cols, n_ret_cols])
     cmap = plt.get_cmap("YlGnBu")
 
@@ -984,7 +917,7 @@ def _render_rep_plots(
     include_trained_probes: bool = True,
     image_rep_names: tuple[str, ...] | list[str] = IMAGE_REP_NAMES,
 ) -> None:
-    """Render downstream plots for a single hook representation (optionally skipping Linear/MLP plots)."""
+    """Render downstream plots for a single hook representation (optionally skipping Linear Probe plots)."""
     plots_dir.mkdir(parents=True, exist_ok=True)
     _plot_knn_classification(
         plots_dir / f"{prefix}01_knn_classification_per_layer.png",
@@ -1003,8 +936,8 @@ def _render_rep_plots(
         image_rep_names=image_rep_names,
     )
     if include_trained_probes:
-        _plot_linear_and_mlp(
-            plots_dir / f"{prefix}03_linear_probe_and_mlp_per_layer.png",
+        _plot_linear_probe(
+            plots_dir / f"{prefix}03_linear_probe_per_layer.png",
             rep_results,
             num_layers,
             title_prefix,
@@ -1132,12 +1065,6 @@ def evaluate_downstream(
     knn_temperature: float = DEFAULT_KNN_TEMPERATURE,
     retrieval_ks: list[int] | None = None,
     logreg_c_grid: list[float] | None = None,
-    mlp_hidden_dim: int = DEFAULT_MLP_HIDDEN_DIM,
-    mlp_dropout: float = DEFAULT_MLP_DROPOUT,
-    mlp_epochs: int = DEFAULT_MLP_EPOCHS,
-    mlp_lr: float = DEFAULT_MLP_LR,
-    mlp_weight_decay: float = DEFAULT_MLP_WEIGHT_DECAY,
-    mlp_batch_size: int = DEFAULT_MLP_BATCH_SIZE,
     fewshot_shots: list[int] | None = None,
     fewshot_seeds: int = DEFAULT_FEWSHOT_SEEDS,
     fewshot_c: float = DEFAULT_FEWSHOT_C,
@@ -1150,8 +1077,8 @@ def evaluate_downstream(
     """Evaluate layer-wise downstream probes, retrieval, rare-class, and few-shot performance."""
     if not features_dir.is_dir():
         raise FileNotFoundError(f"Features directory '{features_dir}' does not exist.")
-    if fewshot_seeds < 1 or mlp_epochs < 1 or knn_batch_size < 1:
-        raise ValueError("fewshot_seeds, mlp_epochs, and knn_batch_size must be >= 1.")
+    if fewshot_seeds < 1 or knn_batch_size < 1:
+        raise ValueError("fewshot_seeds and knn_batch_size must be >= 1.")
 
     reps = ["block"] if representations is None else list(dict.fromkeys(representations))
     for rep in reps:
@@ -1271,6 +1198,7 @@ def evaluate_downstream(
                     res: dict[str, np.ndarray] = {}
                     for k in ks:
                         res[f"knn_{k}_accuracy"] = np.empty(num_layers, dtype=np.float64)
+                        res[f"knn_{k}_balanced_accuracy"] = np.empty(num_layers, dtype=np.float64)
                         res[f"knn_{k}_weighted_f1"] = np.empty(num_layers, dtype=np.float64)
                         res[f"knn_{k}_tail_f1"] = np.empty(num_layers, dtype=np.float64)
                         res[f"knn_{k}_per_class_f1"] = np.empty((num_layers, num_classes), dtype=np.float64)
@@ -1278,19 +1206,22 @@ def evaluate_downstream(
                         res[f"ret_p_{k}"] = np.empty(num_layers, dtype=np.float64)
                         res[f"ret_r_{k}"] = np.empty(num_layers, dtype=np.float64)
 
-                    for p_prefix in ("linear", "mlp"):
-                        res[f"{p_prefix}_accuracy"] = np.empty(num_layers, dtype=np.float64)
-                        res[f"{p_prefix}_weighted_f1"] = np.empty(num_layers, dtype=np.float64)
-                        res[f"{p_prefix}_tail_f1"] = np.empty(num_layers, dtype=np.float64)
-                        res[f"{p_prefix}_per_class_f1"] = np.empty((num_layers, num_classes), dtype=np.float64)
+                    res["linear_accuracy"] = np.empty(num_layers, dtype=np.float64)
+                    res["linear_balanced_accuracy"] = np.empty(num_layers, dtype=np.float64)
+                    res["linear_weighted_f1"] = np.empty(num_layers, dtype=np.float64)
+                    res["linear_tail_f1"] = np.empty(num_layers, dtype=np.float64)
+                    res["linear_per_class_f1"] = np.empty((num_layers, num_classes), dtype=np.float64)
                     res["linear_best_c"] = np.empty(num_layers, dtype=np.float64)
 
                     for k_shot in shots:
                         res[f"fewshot_{k_shot}_accuracy_seeds"] = np.empty((num_layers, fewshot_seeds), dtype=np.float64)
+                        res[f"fewshot_{k_shot}_balanced_accuracy_seeds"] = np.empty((num_layers, fewshot_seeds), dtype=np.float64)
                         res[f"fewshot_{k_shot}_weighted_f1_seeds"] = np.empty((num_layers, fewshot_seeds), dtype=np.float64)
                         res[f"fewshot_{k_shot}_tail_f1_seeds"] = np.empty((num_layers, fewshot_seeds), dtype=np.float64)
                         res[f"fewshot_{k_shot}_accuracy_mean"] = np.empty(num_layers, dtype=np.float64)
                         res[f"fewshot_{k_shot}_accuracy_std"] = np.empty(num_layers, dtype=np.float64)
+                        res[f"fewshot_{k_shot}_balanced_accuracy_mean"] = np.empty(num_layers, dtype=np.float64)
+                        res[f"fewshot_{k_shot}_balanced_accuracy_std"] = np.empty(num_layers, dtype=np.float64)
                         res[f"fewshot_{k_shot}_weighted_f1_mean"] = np.empty(num_layers, dtype=np.float64)
                         res[f"fewshot_{k_shot}_weighted_f1_std"] = np.empty(num_layers, dtype=np.float64)
                         res[f"fewshot_{k_shot}_tail_f1_mean"] = np.empty(num_layers, dtype=np.float64)
@@ -1321,6 +1252,7 @@ def evaluate_downstream(
                         for k in ks:
                             km = knn_ret["knn"][k]
                             res[f"knn_{k}_accuracy"][layer_idx] = km["accuracy"]
+                            res[f"knn_{k}_balanced_accuracy"][layer_idx] = km["balanced_accuracy"]
                             res[f"knn_{k}_weighted_f1"][layer_idx] = km["weighted_f1"]
                             res[f"knn_{k}_tail_f1"][layer_idx] = km["tail_f1"]
                             res[f"knn_{k}_per_class_f1"][layer_idx] = km["per_class_f1"]
@@ -1343,33 +1275,11 @@ def evaluate_downstream(
                             device=device,
                         )
                         res["linear_accuracy"][layer_idx] = lin_m["accuracy"]
+                        res["linear_balanced_accuracy"][layer_idx] = lin_m["balanced_accuracy"]
                         res["linear_weighted_f1"][layer_idx] = lin_m["weighted_f1"]
                         res["linear_tail_f1"][layer_idx] = lin_m["tail_f1"]
                         res["linear_per_class_f1"][layer_idx] = lin_m["per_class_f1"]
                         res["linear_best_c"][layer_idx] = lin_m["best_c"]
-
-                        mlp_m = evaluate_mlp_probe(
-                            x_train_fit=x_tr_fit,
-                            y_train_fit=y_train_fit,
-                            x_val=x_va,
-                            y_val=y_val,
-                            x_test=x_te,
-                            y_test=y_test,
-                            num_classes=num_classes,
-                            rare_class_indices=rare_class_indices,
-                            hidden_dim=mlp_hidden_dim,
-                            dropout=mlp_dropout,
-                            epochs=mlp_epochs,
-                            lr=mlp_lr,
-                            weight_decay=mlp_weight_decay,
-                            batch_size=mlp_batch_size,
-                            seed=seed + layer_idx,
-                            device=device,
-                        )
-                        res["mlp_accuracy"][layer_idx] = mlp_m["accuracy"]
-                        res["mlp_weighted_f1"][layer_idx] = mlp_m["weighted_f1"]
-                        res["mlp_tail_f1"][layer_idx] = mlp_m["tail_f1"]
-                        res["mlp_per_class_f1"][layer_idx] = mlp_m["per_class_f1"]
 
                         fs_m = evaluate_fewshot_probing(
                             x_train_full=x_tr_full,
@@ -1389,10 +1299,13 @@ def evaluate_downstream(
                         for k_shot in shots:
                             fm = fs_m[k_shot]
                             res[f"fewshot_{k_shot}_accuracy_seeds"][layer_idx] = fm["accuracy_seeds"]
+                            res[f"fewshot_{k_shot}_balanced_accuracy_seeds"][layer_idx] = fm["balanced_accuracy_seeds"]
                             res[f"fewshot_{k_shot}_weighted_f1_seeds"][layer_idx] = fm["weighted_f1_seeds"]
                             res[f"fewshot_{k_shot}_tail_f1_seeds"][layer_idx] = fm["tail_f1_seeds"]
                             res[f"fewshot_{k_shot}_accuracy_mean"][layer_idx] = float(fm["accuracy_mean"])
                             res[f"fewshot_{k_shot}_accuracy_std"][layer_idx] = float(fm["accuracy_std"])
+                            res[f"fewshot_{k_shot}_balanced_accuracy_mean"][layer_idx] = float(fm["balanced_accuracy_mean"])
+                            res[f"fewshot_{k_shot}_balanced_accuracy_std"][layer_idx] = float(fm["balanced_accuracy_std"])
                             res[f"fewshot_{k_shot}_weighted_f1_mean"][layer_idx] = float(fm["weighted_f1_mean"])
                             res[f"fewshot_{k_shot}_weighted_f1_std"][layer_idx] = float(fm["weighted_f1_std"])
                             res[f"fewshot_{k_shot}_tail_f1_mean"][layer_idx] = float(fm["tail_f1_mean"])
@@ -1431,11 +1344,8 @@ def evaluate_downstream(
                     "best_linear_layer": int(np.argmax(rep_results[img_rep]["linear_weighted_f1"])) + 1,
                     "best_linear_weighted_f1": float(np.max(rep_results[img_rep]["linear_weighted_f1"])),
                     "best_linear_accuracy": float(np.max(rep_results[img_rep]["linear_accuracy"])),
+                    "best_linear_balanced_accuracy": float(np.max(rep_results[img_rep]["linear_balanced_accuracy"])),
                     "best_linear_tail_f1": float(np.max(rep_results[img_rep]["linear_tail_f1"])),
-                    "best_mlp_layer": int(np.argmax(rep_results[img_rep]["mlp_weighted_f1"])) + 1,
-                    "best_mlp_weighted_f1": float(np.max(rep_results[img_rep]["mlp_weighted_f1"])),
-                    "best_mlp_accuracy": float(np.max(rep_results[img_rep]["mlp_accuracy"])),
-                    "best_mlp_tail_f1": float(np.max(rep_results[img_rep]["mlp_tail_f1"])),
                     "best_knn_weighted_f1": {
                         str(k): {
                             "layer": int(np.argmax(rep_results[img_rep][f"knn_{k}_weighted_f1"])) + 1,
@@ -1485,14 +1395,6 @@ def evaluate_downstream(
             "knn_temperature": knn_temperature,
             "retrieval_ks": ret_ks,
             "logreg_c_grid": c_grid,
-            "mlp_config": {
-                "hidden_dim": mlp_hidden_dim,
-                "dropout": mlp_dropout,
-                "epochs": mlp_epochs,
-                "lr": mlp_lr,
-                "weight_decay": mlp_weight_decay,
-                "batch_size": mlp_batch_size,
-            },
             "fewshot_config": {
                 "shots": shots,
                 "num_seeds": fewshot_seeds,
@@ -1571,12 +1473,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--knn-temperature", type=float, default=DEFAULT_KNN_TEMPERATURE, help="Weighted k-NN softmax temperature.")
     parser.add_argument("--retrieval-ks", nargs="+", type=int, default=list(DEFAULT_RETRIEVAL_KS), help="k-NN retrieval k values (default: 1 5 10 20).")
     parser.add_argument("--logreg-c-grid", nargs="+", type=float, default=list(DEFAULT_LOGREG_C_GRID), help="L2 Logistic Regression C grid.")
-    parser.add_argument("--mlp-hidden-dim", type=int, default=DEFAULT_MLP_HIDDEN_DIM, help="MLP hidden layer width.")
-    parser.add_argument("--mlp-dropout", type=float, default=DEFAULT_MLP_DROPOUT, help="MLP dropout probability.")
-    parser.add_argument("--mlp-epochs", type=int, default=DEFAULT_MLP_EPOCHS, help="MLP training epochs.")
-    parser.add_argument("--mlp-lr", type=float, default=DEFAULT_MLP_LR, help="MLP AdamW learning rate.")
-    parser.add_argument("--mlp-weight-decay", type=float, default=DEFAULT_MLP_WEIGHT_DECAY, help="MLP AdamW weight decay.")
-    parser.add_argument("--mlp-batch-size", type=int, default=DEFAULT_MLP_BATCH_SIZE, help="MLP training batch size.")
     parser.add_argument("--fewshot-shots", nargs="+", type=int, default=list(DEFAULT_FEWSHOT_SHOTS), help="Few-shot labeled cells per class (default: 5 20).")
     parser.add_argument("--fewshot-seeds", type=int, default=DEFAULT_FEWSHOT_SEEDS, help="Number of random few-shot seeds (default: 10).")
     parser.add_argument("--fewshot-c", type=float, default=DEFAULT_FEWSHOT_C, help="Few-shot logistic regression L2 C.")
@@ -1614,12 +1510,6 @@ def main() -> None:
         knn_temperature=args.knn_temperature,
         retrieval_ks=args.retrieval_ks,
         logreg_c_grid=args.logreg_c_grid,
-        mlp_hidden_dim=args.mlp_hidden_dim,
-        mlp_dropout=args.mlp_dropout,
-        mlp_epochs=args.mlp_epochs,
-        mlp_lr=args.mlp_lr,
-        mlp_weight_decay=args.mlp_weight_decay,
-        mlp_batch_size=args.mlp_batch_size,
         fewshot_shots=args.fewshot_shots,
         fewshot_seeds=args.fewshot_seeds,
         fewshot_c=args.fewshot_c,
